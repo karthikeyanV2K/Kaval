@@ -32,6 +32,7 @@ use tracing::info;
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
 mod agent_loop;
+mod engine;
 mod config;
 
 use agent_loop::AgentLoop;
@@ -194,7 +195,7 @@ async fn main() -> anyhow::Result<()> {
     if args.headless {
         run_headless(agent_loop, args.prompt, job_manager.clone(), job_rx).await?;
     } else {
-        run_tui(agent_loop, args.prompt).await?;
+        run_tui(agent_loop, args.prompt, job_manager.clone(), job_rx).await?;
     }
 
     Ok(())
@@ -414,88 +415,72 @@ mod tests {
     }
 }
 
-/// Run with TUI.
-async fn run_tui(mut agent_loop: AgentLoop, initial_prompt: Option<String>) -> anyhow::Result<()> {
-    // Setup terminal
+/// Run with TUI. The engine runs on its own task; the UI only exchanges
+/// `Op`/`Event` messages with it and never awaits a turn.
+async fn run_tui(
+    agent_loop: AgentLoop,
+    initial_prompt: Option<String>,
+    jobs: Arc<JobManager>,
+    job_rx: tokio::sync::broadcast::Receiver<kaval_jobs::CompletionEvent>,
+) -> anyhow::Result<()> {
+    let (engine, engine_task) = engine::spawn(agent_loop, jobs, job_rx);
+    let mut events_rx = engine.subscribe();
+
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    // Create TUI app
     let mut app = App::new();
 
-    // Send initial prompt if provided
     if let Some(prompt) = initial_prompt {
         app.transcript.push(kaval_tui::state::TranscriptLine::User(prompt.clone()));
-        let _ = agent_loop.turn(prompt).await?;
+        let _ = engine.ops.send(Op::SendUserMessage { text: prompt }).await;
     }
 
-    // Event loop
-    let _tick_interval = interval(std::time::Duration::from_millis(33)); // ~30 fps
     let mut last_tick = Instant::now();
-
-    loop {
-        // Handle crossterm events
-        if event::poll(std::time::Duration::from_millis(10))? {
-            match event::read()? {
-                CrosstermEvent::Key(key) => {
-                    // Handle global quit keys
-                    if matches!(key.code, crossterm::event::KeyCode::Char('c') | crossterm::event::KeyCode::Char('q')
-                        if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)) {
-                        // Ctrl+C or Ctrl+Q - cancel turn and shutdown
-                        agent_loop.cancel_turn();
-                        break;
-                    }
-
-                    // Pass to TUI app
-                    let outcome = app.handle_key(key);
-
-                    // Forward any Op to agent loop
-                    if let OpOutcome::Send(op) = outcome {
-                        match op {
-                            Op::SendUserMessage { text } => {
-                                let events = agent_loop.turn(text).await?;
-                                for event in events {
-                                    app.handle_event(event);
-                                }
-                            }
-                            Op::Cancel => {
-                                agent_loop.cancel_turn();
-                            }
-                            Op::Approve { id, allow } => {
-                                // Handle approval (not implemented in v1)
-                                info!("Approval: {} -> {}", id, allow);
-                            }
-                        }
-                    }
-                }
-                CrosstermEvent::Resize(_, _) => {
-                    // Terminal resize handled automatically by ratatui
-                }
-                _ => {}
+    'ui: loop {
+        // Drain engine events without blocking.
+        loop {
+            match events_rx.try_recv() {
+                Ok(ev) => app.handle_event(ev),
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
             }
         }
 
-        // Periodic tick
+        if event::poll(std::time::Duration::from_millis(10))? {
+            if let CrosstermEvent::Key(key) = event::read()? {
+                if matches!(key.code, crossterm::event::KeyCode::Char('c') | crossterm::event::KeyCode::Char('q')
+                    if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL))
+                {
+                    let _ = engine.ops.try_send(Op::Cancel);
+                    break 'ui;
+                }
+                if let OpOutcome::Send(op) = app.handle_key(key) {
+                    if let Op::Approve { id, allow } = &op {
+                        info!("Approval: {} -> {}", id, allow);
+                    }
+                    let _ = engine.ops.try_send(op);
+                }
+            }
+        }
+
         if last_tick.elapsed() >= std::time::Duration::from_millis(33) {
             app.tick();
             last_tick = Instant::now();
         }
-
-        // Render
         terminal.draw(|f| app.render(f))?;
     }
 
-    // Graceful shutdown
-    agent_loop.shutdown().await?;
+    // Stop the engine (closing the ops channel ends its loop), then restore the terminal.
+    drop(engine);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), engine_task).await;
 
-    // Restore terminal
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
     terminal.show_cursor()?;
-
     Ok(())
 }
 

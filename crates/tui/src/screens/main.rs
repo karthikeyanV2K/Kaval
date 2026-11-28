@@ -66,7 +66,7 @@ fn render_transcript(app: &crate::App, frame: &mut Frame, area: Rect) {
                 Span::styled(format!("  {} {}  ", glyph::DONE, name), theme::fg(theme::success())),
                 Span::styled(detail.clone(), theme::fg(theme::dim())),
             ])),
-            TranscriptLine::ToolRunning { name, detail } => lines.push(Line::from(vec![
+            TranscriptLine::ToolRunning { name, detail, .. } => lines.push(Line::from(vec![
                 Span::styled(format!("  {} {}  ", theme::spinner(app.tick), name), theme::fg(theme::accent())),
                 Span::styled(detail.clone(), theme::fg(theme::dim())),
             ])),
@@ -162,7 +162,7 @@ fn render_activity(app: &crate::App, frame: &mut Frame, area: Rect) {
     for entry in app.transcript.iter().rev().take(2).rev() {
         let text = match entry {
             TranscriptLine::ToolDone { name, detail } => format!("✓ {name}  {detail}"),
-            TranscriptLine::ToolRunning { name, detail } => format!("{} {name}  {detail}", theme::spinner(app.tick)),
+            TranscriptLine::ToolRunning { name, detail, .. } => format!("{} {name}  {detail}", theme::spinner(app.tick)),
             TranscriptLine::User(t) => format!("❯ you  {t}"),
             TranscriptLine::Assistant(t) => format!("◆ kaval  {t}"),
             TranscriptLine::Plan(t) => format!("◇ plan  {t}"),

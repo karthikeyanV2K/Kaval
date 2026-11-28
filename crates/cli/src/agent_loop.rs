@@ -66,6 +66,8 @@ pub struct AgentLoop {
     workspace: PathBuf,
     /// Cancellation token for current turn
     turn_cancel: CancellationToken,
+    /// Live event sink (engine mode). Events are also returned from `turn`.
+    sink: Option<tokio::sync::broadcast::Sender<Event>>,
     /// Lock table for tool scheduling
     lock_table: LockTable,
     /// Conversation history
@@ -107,6 +109,7 @@ impl AgentLoop {
             hook_engine,
             workspace,
             turn_cancel: CancellationToken::new(),
+            sink: None,
             lock_table: LockTable::new(),
             messages: Vec::new(),
             system_prompt,
@@ -122,6 +125,30 @@ impl AgentLoop {
         }
     }
 
+    /// Stream every event to `tx` as it is produced.
+    pub fn set_sink(&mut self, tx: tokio::sync::broadcast::Sender<Event>) {
+        self.sink = Some(tx);
+    }
+
+    fn emit(&self, event: &Event) {
+        if let Some(tx) = &self.sink {
+            let _ = tx.send(event.clone());
+        }
+    }
+
+    /// Record an event: stream it live and keep it for the return value.
+    fn push_ev(&self, v: &mut Vec<Event>, event: Event) {
+        self.emit(&event);
+        v.push(event);
+    }
+
+    /// Arm a fresh cancellation token and return a handle to it. Call before
+    /// `turn_inner` so the handle stays valid while the turn runs.
+    pub fn begin_turn(&mut self) -> AgentLoopHandle {
+        self.turn_cancel = CancellationToken::new();
+        self.handle()
+    }
+
     /// Cancel the current turn.
     pub fn cancel_turn(&self) {
         self.turn_cancel.cancel();
@@ -129,8 +156,12 @@ impl AgentLoop {
 
     /// Execute a single turn with the given user input.
     pub async fn turn(&mut self, user_text: String) -> Result<Vec<Event>> {
-        // Reset turn cancellation
-        self.turn_cancel = CancellationToken::new();
+        self.begin_turn();
+        self.turn_inner(user_text).await
+    }
+
+    /// Like `turn` but keeps the cancellation token armed by `begin_turn`.
+    pub async fn turn_inner(&mut self, user_text: String) -> Result<Vec<Event>> {
 
         // Add user message to conversation
         self.messages.push(Message::user(user_text.clone()));
@@ -151,12 +182,12 @@ impl AgentLoop {
 
         loop {
             if self.turn_cancel.is_cancelled() {
-                all_events.push(Event::TurnComplete { stop: StopReason::Cancelled });
+                self.push_ev(&mut all_events, Event::TurnComplete { stop: StopReason::Cancelled });
                 break;
             }
 
             if iteration >= MAX_ITERATIONS {
-                all_events.push(Event::TurnComplete { stop: StopReason::MaxIterations });
+                self.push_ev(&mut all_events, Event::TurnComplete { stop: StopReason::MaxIterations });
                 break;
             }
 
@@ -172,7 +203,7 @@ impl AgentLoop {
                     let err_event = Event::TurnComplete {
                         stop: StopReason::Error(e.to_string()),
                     };
-                    all_events.push(err_event.clone());
+                    self.push_ev(&mut all_events, err_event.clone());
                     self.event_log.append(err_event);
                     return Ok(all_events);
                 }
@@ -190,7 +221,7 @@ impl AgentLoop {
             // Record text delta
             if !assistant_msg.content.is_empty() {
                 let event = Event::TextDelta { text: assistant_msg.content.clone() };
-                all_events.push(event.clone());
+                self.push_ev(&mut all_events, event.clone());
                 self.event_log.append(event);
             }
 
@@ -203,17 +234,17 @@ impl AgentLoop {
                     // Check if turn should continue
                     let has_tool_calls = assistant_msg.tool_calls.as_ref().map(|c| !c.is_empty()).unwrap_or(false);
                     if !has_tool_calls {
-                        all_events.push(Event::TurnComplete { stop: StopReason::EndTurn });
+                        self.push_ev(&mut all_events, Event::TurnComplete { stop: StopReason::EndTurn });
                         break;
                     }
                 } else {
                     // No tool calls, turn ends
-                    all_events.push(Event::TurnComplete { stop: StopReason::EndTurn });
+                    self.push_ev(&mut all_events, Event::TurnComplete { stop: StopReason::EndTurn });
                     break;
                 }
             } else {
                 // No tool calls, turn ends
-                all_events.push(Event::TurnComplete { stop: StopReason::EndTurn });
+                self.push_ev(&mut all_events, Event::TurnComplete { stop: StopReason::EndTurn });
                 break;
             }
 
@@ -309,7 +340,7 @@ impl AgentLoop {
             let result = self.hook_engine.run(HookEvent::PreToolUse, &payload).await;
             if !result.allow {
                 let error = result.reason.unwrap_or_else(|| "blocked by hook".to_string());
-                events.push(Event::ToolFinished {
+                self.push_ev(&mut events, Event::ToolFinished {
                     id: call.id.clone(),
                     output: format!("Blocked: {}", error),
                 });
@@ -318,6 +349,10 @@ impl AgentLoop {
         }
 
         // Execute tools via scheduler - need to convert ToolsRegistry to kaval_core::Registry
+        for (id, name, _) in &call_infos {
+            let ev = Event::ToolStarted { id: id.clone(), name: name.clone() };
+            self.emit(&ev);
+        }
         let core_registry = self.convert_tool_registry();
         let tool_outs = run_turn(calls, &core_registry, &self.lock_table, self.turn_cancel.clone()).await?;
 
@@ -325,7 +360,7 @@ impl AgentLoop {
         for (i, call_out) in tool_outs.iter().enumerate() {
             let (call_id, call_name, call_args) = &call_infos[i];
 
-            // Record tool started
+            // Return value only: ToolStarted was already streamed live before the run.
             events.push(Event::ToolStarted {
                 id: call_id.clone(),
                 name: call_name.clone(),
@@ -345,7 +380,7 @@ impl AgentLoop {
             self.budget.record(tool_tokens);
 
             // Record tool finished
-            events.push(Event::ToolFinished {
+            self.push_ev(&mut events, Event::ToolFinished {
                 id: call_id.clone(),
                 output: call_out.output.clone(),
             });

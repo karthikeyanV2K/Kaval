@@ -224,3 +224,35 @@ fn todo_render_marks() {
     let t = kaval_tui::state::Todo { text: "x".into(), state: TodoState::Done, note: None };
     assert_eq!(t.render_line(), "[x] x");
 }
+
+#[test]
+fn parallel_tool_calls_pair_by_id_in_any_order() {
+    use kaval_protocol::Event;
+    use kaval_tui::state::TranscriptLine;
+    let mut app = kaval_tui::App::new();
+    app.transcript.clear();
+    for (id, name) in [("a", "read_file"), ("b", "grep"), ("c", "shell")] {
+        app.handle_event(Event::ToolStarted { id: id.into(), name: name.into() });
+    }
+    // finish out of order
+    app.handle_event(Event::ToolFinished { id: "b".into(), output: "B".into() });
+    app.handle_event(Event::ToolFinished { id: "c".into(), output: "C".into() });
+    app.handle_event(Event::ToolFinished { id: "a".into(), output: "A".into() });
+    assert_eq!(app.transcript.len(), 3, "no extra rows");
+    let done: Vec<(String, String)> = app
+        .transcript
+        .iter()
+        .filter_map(|l| match l {
+            TranscriptLine::ToolDone { name, detail } => Some((name.clone(), detail.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        done,
+        vec![
+            ("read_file".into(), "A".into()),
+            ("grep".into(), "B".into()),
+            ("shell".into(), "C".into())
+        ]
+    );
+}

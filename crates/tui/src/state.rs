@@ -334,7 +334,7 @@ pub enum TranscriptLine {
     /// A tool call line (done).
     ToolDone { name: String, detail: String },
     /// A tool call line (running).
-    ToolRunning { name: String, detail: String },
+    ToolRunning { id: String, name: String, detail: String },
     /// A plain system note.
     Note(String),
 }

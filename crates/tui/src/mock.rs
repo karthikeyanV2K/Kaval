@@ -17,7 +17,7 @@ pub fn main_app() -> App {
         TranscriptLine::User("run the full test suite".to_string()),
         TranscriptLine::Plan("run tests in background, fix failures, report.".to_string()),
         TranscriptLine::ToolDone { name: "write_todos".to_string(), detail: "3 tasks".to_string() },
-        TranscriptLine::ToolRunning { name: "run_shell_command".to_string(), detail: "cargo test".to_string() },
+        TranscriptLine::ToolRunning { id: "mock".to_string(), name: "run_shell_command".to_string(), detail: "cargo test".to_string() },
         TranscriptLine::Assistant("Tests running in background; I'll continue with the lint config meanwhile.".to_string()),
     ];
     app.todos = vec![

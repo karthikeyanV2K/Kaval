@@ -155,23 +155,29 @@ impl App {
                 self.push_assistant_delta(&text);
             }
             Event::ToolStarted { id, name } => {
-                let _ = id;
                 self.transcript.push(TranscriptLine::ToolRunning {
+                    id,
                     name,
                     detail: String::new(),
                 });
             }
             Event::ToolFinished { id, output } => {
-                let _ = id;
-                if let Some(TranscriptLine::ToolRunning { name, .. }) = self.transcript.last() {
-                    let name = name.clone();
-                    self.transcript.pop();
-                    self.transcript.push(TranscriptLine::ToolDone { name, detail: output });
-                } else {
-                    self.transcript.push(TranscriptLine::ToolDone {
+                // Pair by id: parallel calls finish in any order.
+                let pos = self.transcript.iter().rposition(
+                    |l| matches!(l, TranscriptLine::ToolRunning { id: rid, .. } if *rid == id),
+                );
+                match pos {
+                    Some(i) => {
+                        let name = match &self.transcript[i] {
+                            TranscriptLine::ToolRunning { name, .. } => name.clone(),
+                            _ => "tool".to_string(),
+                        };
+                        self.transcript[i] = TranscriptLine::ToolDone { name, detail: output };
+                    }
+                    None => self.transcript.push(TranscriptLine::ToolDone {
                         name: "tool".to_string(),
                         detail: output,
-                    });
+                    }),
                 }
             }
             Event::ApprovalNeeded { id, tool, summary } => {

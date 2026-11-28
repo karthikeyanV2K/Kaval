@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/protocol",
+    "crates/core",
+    "crates/mock-llm",
+    "crates/providers",
+    "crates/tools",
+    "crates/jobs",
+    "crates/tui",
+    "crates/sandbox",
+    "crates/hooks",
+    "crates/mcp",
+    "crates/acp",
+    "crates/worktrees",
+    "crates/subagents",
+    "crates/session",
+    "crates/context",
+    "crates/cli",
+]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+thiserror = "1"
+futures = "0.3"
+bytes = "1"
+async-trait = "0.1"
+tokio-stream = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+ratatui = "0.29"
+crossterm = "0.28"
+unicode-width = "0.2"

@@ -1,0 +1,11 @@
+[package]
+name = "kaval-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kaval-protocol = { path = "../protocol" }
+ratatui.workspace = true
+crossterm.workspace = true
+unicode-width.workspace = true

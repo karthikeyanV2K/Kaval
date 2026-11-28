@@ -1,0 +1,13 @@
+[package]
+name = "kaval-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kaval-protocol = { path = "../protocol" }
+kaval-tools = { path = "../tools" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+thiserror.workspace = true

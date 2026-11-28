@@ -1,0 +1,40 @@
+[package]
+name = "kaval-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kaval"
+path = "src/main.rs"
+
+[dependencies]
+kaval-protocol = { path = "../protocol" }
+kaval-core = { path = "../core" }
+kaval-providers = { path = "../providers" }
+kaval-tools = { path = "../tools" }
+kaval-jobs = { path = "../jobs" }
+kaval-tui = { path = "../tui" }
+kaval-sandbox = { path = "../sandbox" }
+kaval-hooks = { path = "../hooks" }
+kaval-subagents = { path = "../subagents" }
+kaval-worktrees = { path = "../worktrees" }
+kaval-session = { path = "../session" }
+kaval-context = { path = "../context" }
+
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+crossterm = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+ratatui = { workspace = true }
+reqwest = { workspace = true }
+futures = { workspace = true }
+async-trait = { workspace = true }
+tokio-stream = { workspace = true }
+anyhow = "1"
+toml = "0.8"

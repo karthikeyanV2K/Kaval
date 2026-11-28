@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderConfig {
+    #[serde(alias = "openai", alias = "openai_chat")]
     OpenAiChat,
     Anthropic,
     Gemini,
@@ -33,8 +34,11 @@ impl ProviderConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxModeConfig {
+    #[serde(alias = "readonly")]
     ReadOnly,
+    #[serde(alias = "workspace")]
     WorkspaceWrite,
+    #[serde(alias = "full")]
     FullAccess,
 }
 
@@ -113,5 +117,19 @@ trait AnyhowExt<T> {
 impl<T> AnyhowExt<T> for Option<T> {
     fn ok_or_anyhow<E: std::fmt::Display>(self, msg: E) -> anyhow::Result<T> {
         self.ok_or_else(|| anyhow::anyhow!(msg.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_accepts_the_same_aliases_as_the_cli_flags() {
+        let c: Config = toml::from_str("provider = \"openai\"\nsandbox_mode = \"workspace\"").unwrap();
+        assert_eq!(c.provider, Some(ProviderConfig::OpenAiChat));
+        assert_eq!(c.sandbox_mode, Some(SandboxModeConfig::WorkspaceWrite));
+        let c: Config = toml::from_str("provider = \"open_ai_chat\"").unwrap();
+        assert_eq!(c.provider, Some(ProviderConfig::OpenAiChat));
     }
 }

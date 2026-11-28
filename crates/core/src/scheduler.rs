@@ -333,4 +333,76 @@ mod tests {
             .unwrap();
         assert_eq!(max.load(Ordering::SeqCst), 1, "writes on one key must not overlap");
     }
+
+    struct SlowRead {
+        active: Arc<AtomicUsize>,
+        max: Arc<AtomicUsize>,
+    }
+    impl Tool for SlowRead {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "r".into(),
+                description: "r".into(),
+                schema: serde_json::json!({}),
+                read_only: true,
+                concurrency_safe: true,
+                idempotent: true,
+            }
+        }
+        fn keys(&self, args: &Value) -> Vec<ResKey> {
+            vec![ResKey::Read(args["p"].as_str().unwrap().into())]
+        }
+        fn run<'a>(&'a self, _a: Value, _cx: &'a ToolCx, _c: CancellationToken) -> BoxFuture<'a, ToolOut> {
+            Box::pin(async move {
+                let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                ToolOut::ok("ok")
+            })
+        }
+    }
+
+    fn slow_calls(n: usize, same: bool) -> Vec<Call> {
+        (0..n)
+            .map(|i| Call {
+                id: i.to_string(),
+                name: "r".into(),
+                args: serde_json::json!({ "p": if same { "k".to_string() } else { format!("k{i}") } }),
+            })
+            .collect()
+    }
+
+    /// Proves real parallelism: 6 x 100ms reads finish in ~100ms, not ~600ms.
+    #[tokio::test]
+    async fn reads_run_in_parallel_wall_clock() {
+        for same_key in [true, false] {
+            let active = Arc::new(AtomicUsize::new(0));
+            let max = Arc::new(AtomicUsize::new(0));
+            let mut reg = Registry::new();
+            reg.register(Arc::new(SlowRead { active, max: max.clone() }));
+            let t = std::time::Instant::now();
+            let out = run_turn(slow_calls(6, same_key), &reg, &LockTable::new(), CancellationToken::new())
+                .await
+                .unwrap();
+            let el = t.elapsed();
+            assert_eq!(out.len(), 6);
+            assert!(max.load(Ordering::SeqCst) >= 4, "max in flight {}", max.load(Ordering::SeqCst));
+            assert!(el < Duration::from_millis(350), "took {el:?}, expected ~100ms");
+        }
+    }
+
+    /// Writes to different keys must not block each other.
+    #[tokio::test]
+    async fn writes_on_distinct_keys_overlap() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let max = Arc::new(AtomicUsize::new(0));
+        let mut reg = Registry::new();
+        reg.register(Arc::new(CountingWrite { active, max: max.clone() }));
+        let calls: Vec<Call> = (0..4)
+            .map(|i| Call { id: i.to_string(), name: "w".into(), args: serde_json::json!({ "p": format!("f{i}") }) })
+            .collect();
+        run_turn(calls, &reg, &LockTable::new(), CancellationToken::new()).await.unwrap();
+        assert!(max.load(Ordering::SeqCst) >= 2);
+    }
 }

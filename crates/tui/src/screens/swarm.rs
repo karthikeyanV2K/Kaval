@@ -133,7 +133,7 @@ fn render_grid_footer(app: &crate::App, frame: &mut Frame, area: Rect) {
         "agents {} | jobs {} | ctx {}% | {} | Tab focus  z zoom  x kill  Alt+A close",
         app.panes.len(),
         app.running_jobs(),
-        (app.budget.token_frac() * 100.0).round() as u32,
+        app.ctx_pct,
         app.budget.money()
     );
     frame.render_widget(Paragraph::new(Line::from(Span::styled(text, theme::fg(theme::dim())))), area);

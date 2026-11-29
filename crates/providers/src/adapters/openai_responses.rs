@@ -89,7 +89,15 @@ fn build_body(req: &ChatRequest, stream: bool) -> Value {
         input.push(json!({ "role": "system", "content": system }));
     }
     for message in messages {
-        input.push(json!({ "role": role_str(message.role), "content": message.content }));
+        if message.role == Role::Tool {
+            input.push(json!({
+                "type": "function_call_output",
+                "call_id": message.tool_call_id.clone().unwrap_or_default(),
+                "output": message.content,
+            }));
+        } else {
+            input.push(json!({ "role": role_str(message.role), "content": message.content }));
+        }
     }
 
     let mut body = json!({
@@ -169,6 +177,7 @@ fn parse_response(value: &Value) -> Result<ChatResponse> {
         } else {
             Some(tool_calls)
         },
+        tool_call_id: None,
     };
     let finish_reason = value
         .get("status")
@@ -223,4 +232,19 @@ fn parse_delta(value: &Value) -> Option<StreamEvent> {
 
 fn truncate(text: &str) -> String {
     text.chars().take(500).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_message_serializes_call_id() {
+        let message = Message::tool("result text", "call_42");
+        let req = ChatRequest::new("gpt-4o").with_message(message);
+        let body = build_body(&req, false);
+        assert_eq!(body["input"][0]["type"], "function_call_output");
+        assert_eq!(body["input"][0]["call_id"], "call_42");
+        assert_eq!(body["input"][0]["output"], "result text");
+    }
 }

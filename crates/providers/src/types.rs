@@ -28,6 +28,9 @@ pub struct Message {
     /// Tool calls requested by the assistant, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
+    /// For [`Role::Tool`] messages, the id of the tool call this result answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl Message {
@@ -37,6 +40,7 @@ impl Message {
             role,
             content: content.into(),
             tool_calls: None,
+            tool_call_id: None,
         }
     }
 
@@ -48,6 +52,16 @@ impl Message {
     /// Construct an assistant message.
     pub fn assistant(content: impl Into<String>) -> Self {
         Self::new(Role::Assistant, content)
+    }
+
+    /// Construct a tool-result message carrying the id of the call it answers.
+    pub fn tool(content: impl Into<String>, tool_call_id: impl Into<String>) -> Self {
+        Self {
+            role: Role::Tool,
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
+        }
     }
 }
 

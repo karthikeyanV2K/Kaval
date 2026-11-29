@@ -8,6 +8,7 @@ use std::time::Duration;
 use kaval_jobs::{CompletionEvent, JobManager};
 use kaval_protocol::{Event, JobState, Op, StopReason};
 use tokio::sync::{broadcast, mpsc};
+use tracing::info;
 
 use crate::agent_loop::AgentLoop;
 use crate::format_job_completion;
@@ -36,6 +37,20 @@ pub fn spawn(
     let engine = Engine { ops: ops_tx, events: ev_tx.clone() };
 
     let handle = tokio::spawn(async move {
+        // Sub-agent events arrive on an mpsc channel (the swarm tasks take an
+        // `mpsc::Sender<Event>`); forward them onto the broadcast bus so the
+        // frontend sees tagged `Event::Agent` values like any other event.
+        let (swarm_tx, mut swarm_rx) = mpsc::channel::<Event>(256);
+        let swarm_ev_tx = ev_tx.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = swarm_rx.recv().await {
+                let _ = swarm_ev_tx.send(ev);
+            }
+        });
+        // Clone of the shared approval registry so `Op::Approve` can be routed
+        // to the parked call without borrowing the agent loop.
+        let approvals = agent.approval_registry();
+
         let mut queue: VecDeque<String> = VecDeque::new();
         let mut pending_jobs: VecDeque<CompletionEvent> = VecDeque::new();
 
@@ -66,13 +81,21 @@ pub fn spawn(
                         None => break 'outer,
                         Some(Op::SendUserMessage { text }) => text,
                         Some(Op::Cancel) => { agent.cancel_turn(); continue }
-                        Some(Op::Approve { .. }) => continue,
+                        Some(Op::Approve { id, allow }) => {
+                            let _ = approvals.resolve(&id, allow).await;
+                            continue;
+                        }
                     },
                     got = job_rx.recv() => { if let Ok(e) = got { pending_jobs.push_back(e); } continue }
                 }
             };
 
             // ---- run one turn while still listening for Cancel / new input ----
+            // Kick off the swarm's builders first: this clones the provider
+            // handles and returns immediately, so it does not hold the loop
+            // while the lead turn runs. Their events are tagged with the
+            // producing agent id and forwarded on the broadcast bus.
+            let swarm_handle = agent.spawn_swarm_tasks(swarm_tx.clone(), text.clone());
             let cancel = agent.begin_turn();
             let fut = agent.turn_inner(text);
             tokio::pin!(fut);
@@ -88,10 +111,16 @@ pub fn spawn(
                         None => { cancel.cancel(); }
                         Some(Op::Cancel) => cancel.cancel(),
                         Some(Op::SendUserMessage { text }) => queue.push_back(text),
-                        Some(Op::Approve { .. }) => {}
+                        Some(Op::Approve { id, allow }) => {
+                            let _ = approvals.resolve(&id, allow).await;
+                        }
                     },
                     got = job_rx.recv() => { if let Ok(e) = got { pending_jobs.push_back(e); } }
                 }
+            }
+            // Let the sub-agent turns finish before picking up the next message.
+            if let Err(e) = swarm_handle.await {
+                info!("swarm task error: {e}");
             }
         }
         let _ = agent.shutdown().await;

@@ -14,9 +14,11 @@ use std::time::Duration;
 use kaval_protocol::{ResKey, ToolSpec};
 use serde_json::Value;
 use thiserror::Error;
-use tokio::sync::{Mutex, Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore};
+use tokio::sync::{mpsc, Mutex, Notify, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
+
+use crate::approval::ApprovalGate;
 
 /// Global concurrency cap across all tool classes.
 pub static SEM_GLOBAL: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(8));
@@ -128,6 +130,18 @@ impl ToolOut {
     }
 }
 
+/// A single tool completion, tagged with the id of the call that produced it.
+///
+/// Streamed by [`run_turn_streaming`] the instant a call finishes so a
+/// frontend can pair the output with the originating `ToolStarted` row.
+#[derive(Debug, Clone)]
+pub struct Completion {
+    /// Id of the call this output belongs to.
+    pub id: String,
+    /// The produced output.
+    pub out: ToolOut,
+}
+
 /// A tool the scheduler can run.
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
@@ -210,20 +224,75 @@ pub struct Call {
 }
 
 /// Run one turn's calls in parallel waves, preserving original order.
+///
+/// A thin compatibility wrapper over [`run_turn_streaming`]: it drains the
+/// completion channel in the background and returns the ordered outputs.
 pub async fn run_turn(
     calls: Vec<Call>,
     reg: &Registry,
     locks: &LockTable,
     turn_cancel: CancellationToken,
 ) -> Result<Vec<ToolOut>, SchedulerError> {
+    let (tx, mut rx) = mpsc::channel(calls.len().max(1));
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let out = run_turn_streaming(calls, reg, locks, turn_cancel, tx).await;
+    let _ = drain.await;
+    out
+}
+
+/// Run one turn's calls in parallel waves, streaming each completion through
+/// `tx` the instant its call finishes.
+///
+/// Completions are emitted in *completion* order (fastest first), each tagged
+/// with the originating call id via [`Completion::id`]. The returned vector
+/// preserves the *original* call order, so callers that need positional
+/// results (like [`run_turn`]) can still index by call position.
+pub async fn run_turn_streaming(
+    calls: Vec<Call>,
+    reg: &Registry,
+    locks: &LockTable,
+    turn_cancel: CancellationToken,
+    tx: mpsc::Sender<Completion>,
+) -> Result<Vec<ToolOut>, SchedulerError> {
+    run_turn_streaming_gated(calls, reg, locks, turn_cancel, tx, None).await
+}
+
+/// Like [`run_turn_streaming`], but routes calls that need approval through
+/// `gate` first.
+///
+/// A call whose policy returns a summary is parked until the gate resolves:
+/// an allow runs it, while a deny or timeout yields `ToolOut::err("denied")`
+/// without executing. Calls that need no approval (read-only tools, or any
+/// tool under `FullAccess`) run immediately, so one pending approval never
+/// serializes the rest of the turn.
+pub async fn run_turn_streaming_gated(
+    calls: Vec<Call>,
+    reg: &Registry,
+    locks: &LockTable,
+    turn_cancel: CancellationToken,
+    tx: mpsc::Sender<Completion>,
+    gate: Option<ApprovalGate>,
+) -> Result<Vec<ToolOut>, SchedulerError> {
     let n = calls.len();
     let mut set = JoinSet::new();
 
     for (i, c) in calls.into_iter().enumerate() {
         let tool = reg.resolve(&c.name)?;
+        let spec = tool.spec();
+        let approval = gate
+            .clone()
+            .and_then(|g| g.required(&spec, &c.args).map(|summary| (g, summary)));
         let locks = locks.clone();
         let cancel = turn_cancel.child();
+        let tx = tx.clone();
         set.spawn(async move {
+            if let Some((gate, summary)) = approval {
+                if !gate.await_decision(&c.id, &c.name, &summary).await {
+                    let out = ToolOut::err("denied");
+                    let _ = tx.send(Completion { id: c.id, out: out.clone() }).await;
+                    return Ok::<_, SchedulerError>((i, out));
+                }
+            }
             let keys = tool.keys(&c.args);
             let write = keys
                 .iter()
@@ -232,6 +301,9 @@ pub async fn run_turn(
             let _p = SEM_GLOBAL.acquire().await.map_err(|_| SchedulerError::Closed)?;
             let cx = ToolCx { cancel: cancel.clone() };
             let out = tool.run(c.args, &cx, cancel).await;
+            // Emit the completion the moment this call finishes. A closed
+            // receiver (caller dropped it) is not an error for the batch.
+            let _ = tx.send(Completion { id: c.id, out: out.clone() }).await;
             Ok::<_, SchedulerError>((i, out))
         });
     }
@@ -294,6 +366,33 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 self.active.fetch_sub(1, Ordering::SeqCst);
                 ToolOut::ok("done")
+            })
+        }
+    }
+
+    /// A read-only tool that sleeps for a fixed duration before returning.
+    struct Delayed {
+        name: &'static str,
+        millis: u64,
+    }
+    impl Tool for Delayed {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: self.name.into(),
+                description: self.name.into(),
+                schema: serde_json::json!({}),
+                read_only: true,
+                concurrency_safe: true,
+                idempotent: true,
+            }
+        }
+        fn keys(&self, _args: &Value) -> Vec<ResKey> {
+            vec![ResKey::Read("mem".into())]
+        }
+        fn run<'a>(&'a self, _args: Value, _cx: &'a ToolCx, _c: CancellationToken) -> BoxFuture<'a, ToolOut> {
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(self.millis)).await;
+                ToolOut::ok(self.name)
             })
         }
     }
@@ -404,5 +503,33 @@ mod tests {
             .collect();
         run_turn(calls, &reg, &LockTable::new(), CancellationToken::new()).await.unwrap();
         assert!(max.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[tokio::test]
+    async fn streaming_yields_completions_in_finish_order() {
+        let mut reg = Registry::new();
+        reg.register(Arc::new(Delayed { name: "slow", millis: 120 }));
+        reg.register(Arc::new(Delayed { name: "fast", millis: 0 }));
+        let calls = vec![
+            Call { id: "slow".into(), name: "slow".into(), args: serde_json::json!({}) },
+            Call { id: "fast".into(), name: "fast".into(), args: serde_json::json!({}) },
+        ];
+        let (tx, mut rx) = mpsc::channel(4);
+        let reg = reg.clone();
+        let locks = LockTable::new();
+        let handle = tokio::spawn(async move {
+            run_turn_streaming(calls, &reg, &locks, CancellationToken::new(), tx).await
+        });
+
+        let first = rx.recv().await.expect("first completion");
+        assert_eq!(first.id, "fast", "the fast call must complete first");
+        let second = rx.recv().await.expect("second completion");
+        assert_eq!(second.id, "slow");
+
+        let ordered = handle.await.unwrap().unwrap();
+        assert_eq!(ordered.len(), 2);
+        // Positional order is preserved regardless of completion order.
+        assert_eq!(ordered[0].output, "slow");
+        assert_eq!(ordered[1].output, "fast");
     }
 }

@@ -3,7 +3,7 @@
 use kaval_protocol::{Event, JobState, Op, StopReason};
 use kaval_tui::app::{Focus, Overlay};
 use kaval_tui::grid::{self, GridMode, GridPreset};
-use kaval_tui::keymap::{self, Action};
+use kaval_tui::keymap;
 use kaval_tui::layout;
 use kaval_tui::state::{DockState, OpOutcome, TodoState};
 use kaval_tui::App;
@@ -255,4 +255,155 @@ fn parallel_tool_calls_pair_by_id_in_any_order() {
             ("shell".into(), "C".into())
         ]
     );
+}
+
+#[test]
+fn stats_event_updates_header_fields() {
+    let mut app = App::new();
+    app.handle_event(Event::Stats {
+        model: "claude-sonnet".into(),
+        ctx_pct: 37,
+        cost_usd: 0.42,
+        tokens: 14_000,
+        running_jobs: 2,
+    });
+    assert_eq!(app.model, "claude-sonnet");
+    assert_eq!(app.ctx_pct, 37);
+    assert!((app.budget.spent - 0.42).abs() < 1e-9);
+    assert_eq!(app.budget.tokens, 14_000);
+}
+
+#[test]
+fn stats_event_renders_model_and_counters_in_header() {
+    use kaval_tui::render_to_string;
+    let mut app = App::new();
+    app.handle_event(Event::Stats {
+        model: "claude-sonnet".into(),
+        ctx_pct: 37,
+        cost_usd: 0.42,
+        tokens: 14_000,
+        running_jobs: 0,
+    });
+    let out = render_to_string(&app, 120, 40);
+    let header = out.lines().next().unwrap_or("");
+    assert!(header.contains("claude-sonnet"), "header was {header:?}");
+    assert!(header.contains("ctx 37%"), "header was {header:?}");
+    assert!(header.contains("$0.42"), "header was {header:?}");
+    assert!(!header.contains("no model"), "header was {header:?}");
+}
+
+#[test]
+fn completed_job_updated_renders_job_id_no_spinner_nonzero_age() {
+    use kaval_tui::render_to_string;
+    let mut app = App::new();
+    app.dock = kaval_tui::state::DockState::Expanded;
+    // A running job that has aged a little, then completes.
+    app.handle_event(Event::JobUpdated { id: "7".into(), state: JobState::Running });
+    app.tick();
+    app.tick();
+    app.tick();
+    app.handle_event(Event::JobUpdated {
+        id: "7".into(),
+        state: JobState::Completed { exit_code: 0 },
+    });
+    let job = &app.jobs[0];
+    assert_eq!(job.display_id(), "job-7");
+    assert!(!job.is_running());
+    assert!(job.age_secs > 0, "age was {}", job.age_secs);
+
+    let out = render_to_string(&app, 120, 40);
+    assert!(out.contains("job-7"), "output missing job-7:\n{out}");
+    assert!(out.contains("done (0)"), "output missing done state:\n{out}");
+    // No spinner glyph anywhere on the completed job row.
+    let job_row = out
+        .lines()
+        .find(|l| l.contains("job-7"))
+        .expect("job row present");
+    for frame in kaval_tui::theme::SPINNER {
+        assert!(!job_row.contains(frame), "spinner {frame:?} leaked into {job_row:?}");
+    }
+    // Real, non-zero age is shown (not 00:00).
+    assert!(job_row.contains("00:03"), "row missing real age: {job_row:?}");
+}
+
+#[test]
+fn approve_key_sends_approve_true_and_closes_modal() {
+    let mut app = App::new();
+    app.handle_event(Event::ApprovalNeeded {
+        id: "a1".into(),
+        tool: "shell".into(),
+        summary: "rm -rf /".into(),
+    });
+    let outcome = app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    match outcome {
+        OpOutcome::Send(Op::Approve { id, allow }) => {
+            assert_eq!(id, "a1");
+            assert!(allow);
+        }
+        other => panic!("expected Send(Approve allow:true), got {other:?}"),
+    }
+    assert_eq!(app.overlay, Overlay::None);
+    assert!(app.approvals.is_empty());
+}
+
+#[test]
+fn deny_key_sends_approve_false_and_closes_modal() {
+    let mut app = App::new();
+    app.handle_event(Event::ApprovalNeeded {
+        id: "a1".into(),
+        tool: "shell".into(),
+        summary: "rm -rf /".into(),
+    });
+    let outcome = app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    match outcome {
+        OpOutcome::Send(Op::Approve { id, allow }) => {
+            assert_eq!(id, "a1");
+            assert!(!allow);
+        }
+        other => panic!("expected Send(Approve allow:false), got {other:?}"),
+    }
+    assert_eq!(app.overlay, Overlay::None);
+    assert!(app.approvals.is_empty());
+}
+
+#[test]
+fn approve_key_resolves_all_pending_with_send_many() {
+    let mut app = App::new();
+    app.handle_event(Event::ApprovalNeeded { id: "a1".into(), tool: "shell".into(), summary: "one".into() });
+    app.handle_event(Event::ApprovalNeeded { id: "a2".into(), tool: "edit_file".into(), summary: "two".into() });
+    let outcome = app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    match outcome {
+        OpOutcome::SendMany(ops) => {
+            assert_eq!(ops.len(), 2);
+            assert!(ops.iter().all(|op| matches!(op, Op::Approve { allow: true, .. })));
+        }
+        other => panic!("expected SendMany, got {other:?}"),
+    }
+    assert!(app.approvals.is_empty());
+}
+
+#[test]
+fn agent_tagged_text_delta_updates_only_that_pane() {
+    use kaval_tui::state::RosterEntry;
+    let mut app = App::new();
+    app.swarm = true;
+    app.set_swarm_roster(&[
+        RosterEntry::new("lead", "main", 200_000, 8),
+        RosterEntry::new("builder-1", "wt/auth", 180_000, 8),
+        RosterEntry::new("builder-2", "wt/api", 280_000, 8),
+    ]);
+    let before1 = app.panes[1].stream.clone();
+    let before2 = app.panes[2].stream.clone();
+
+    app.handle_event(Event::Agent {
+        agent: "builder-1".into(),
+        event: Box::new(Event::TextDelta { text: "editing auth.rs".into() }),
+    });
+
+    // Only builder-1's pane changed.
+    assert_eq!(app.panes[1].stream.last().map(String::as_str), Some("editing auth.rs"));
+    assert_eq!(app.panes[1].state, kaval_tui::state::AgentState::Running);
+    assert_eq!(app.panes[2].stream, before2, "builder-2 pane must be untouched");
+    assert_eq!(app.panes[0].stream, Vec::<String>::new(), "lead pane must be untouched");
+    assert_ne!(app.panes[1].stream, before1);
 }

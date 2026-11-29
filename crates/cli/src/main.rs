@@ -17,17 +17,15 @@ use kaval_jobs::JobManager;
 use kaval_protocol::Op;
 use kaval_providers::{
     adapters::{Anthropic, Gemini, OpenAiChat},
-    failover::{RetryPolicy, failover},
     provider::Provider,
-    types::{ChatRequest, ChatResponse, Message, Role as ProviderRole, ToolCall},
 };
 use kaval_sandbox::{create as create_sandbox};
 use kaval_session::EventLog;
 use kaval_subagents::{AgentSpec, Limits, PlanGate, Role, Swarm};
 use kaval_tools::Registry as ToolsRegistry;
+use kaval_worktrees::WorktreeManager;
 use kaval_tui::{App, state::OpOutcome};
 use ratatui::{Terminal, backend::CrosstermBackend};
-use tokio::time::interval;
 use tracing::info;
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
@@ -69,6 +67,10 @@ struct Args {
     /// Token budget for context window
     #[arg(long, env = "KAVAL_TOKEN_BUDGET")]
     token_budget: Option<u64>,
+
+    /// Approval wait timeout in seconds (default 60)
+    #[arg(long, env = "KAVAL_APPROVAL_TIMEOUT")]
+    approval_timeout: Option<u64>,
 
     /// Run in headless mode (no TUI)
     #[arg(long)]
@@ -113,6 +115,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(t) = args.token_budget {
         config.token_budget = Some(t);
     }
+    if let Some(t) = args.approval_timeout {
+        config.approval_timeout_secs = Some(t);
+    }
 
     // Validate required config
     let provider = config.provider.ok_or_anyhow("provider not configured")?;
@@ -126,6 +131,7 @@ async fn main() -> anyhow::Result<()> {
     let sandbox_mode = config.sandbox_mode.unwrap_or(config::SandboxModeConfig::WorkspaceWrite);
     let max_agents = config.max_agents.unwrap_or(4);
     let token_budget = config.token_budget.unwrap_or(200_000);
+    let approval_timeout = config.approval_timeout_secs.unwrap_or(60);
 
     info!("Starting kaval with provider={:?}, model={}, sandbox={:?}", provider, model, sandbox_mode);
 
@@ -175,22 +181,30 @@ async fn main() -> anyhow::Result<()> {
     let lead_spec = AgentSpec::new("lead", Role::Lead, model.clone(), token_budget);
     let _lead_id = swarm.spawn(lead_spec)?;
 
+    // Populate the swarm with builders (each in its own git worktree) so the
+    // grid shows real per-agent activity rather than empty mock panes.
+    let worktrees = WorktreeManager::new(&workspace);
+    spawn_default_roster(&swarm, &worktrees, &model, token_budget, max_agents).await?;
+
     // Create hook engine
     let hook_engine = HookEngine::new();
 
     // Create agent loop
-    let mut agent_loop = AgentLoop::new(
+    let agent_loop = AgentLoop::new(
         tool_registry,
         provider_chain,
         event_log,
         inspector,
         budget,
+        (*job_manager).clone(),
         sandbox,
         swarm,
         plan_gate,
         hook_engine,
         workspace.clone(),
-    );
+        model.clone(),
+    )
+    .with_approval_timeout(approval_timeout);
 
     if args.headless {
         run_headless(agent_loop, args.prompt, job_manager.clone(), job_rx).await?;
@@ -198,6 +212,43 @@ async fn main() -> anyhow::Result<()> {
         run_tui(agent_loop, args.prompt, job_manager.clone(), job_rx).await?;
     }
 
+    Ok(())
+}
+
+/// Populate `swarm` with a default builder roster (up to `max_agents` agents,
+/// including the lead already spawned by the caller).
+///
+/// Each code-writing agent gets its own git worktree created through
+/// `worktrees`; reviewers/explorers share the main checkout. Worktree creation
+/// is best-effort: on failure the agent still spawns, just without a worktree.
+async fn spawn_default_roster(
+    swarm: &Swarm,
+    worktrees: &WorktreeManager,
+    model: &str,
+    token_budget: u64,
+    max_agents: usize,
+) -> anyhow::Result<()> {
+    let candidates = [
+        ("builder-1", Role::Builder),
+        ("builder-2", Role::Builder),
+        ("reviewer", Role::Reviewer),
+    ];
+    for (name, role) in candidates {
+        if swarm.len() >= max_agents {
+            break;
+        }
+        let mut spec = AgentSpec::new(name, role, model, token_budget);
+        if role.can_write() {
+            let branch = format!("kaval/{name}");
+            match worktrees.create(&branch, "HEAD").await {
+                Ok(wt) => spec = spec.with_worktree(wt.path),
+                Err(e) => info!("could not create worktree for {name}: {e}"),
+            }
+        }
+        if let Err(e) = swarm.spawn(spec) {
+            info!("could not spawn {name}: {e}");
+        }
+    }
     Ok(())
 }
 
@@ -423,6 +474,9 @@ async fn run_tui(
     jobs: Arc<JobManager>,
     job_rx: tokio::sync::broadcast::Receiver<kaval_jobs::CompletionEvent>,
 ) -> anyhow::Result<()> {
+    // Build the swarm grid panes from the engine's live agent roster before the
+    // engine takes ownership of the loop.
+    let roster = agent_loop.roster();
     let (engine, engine_task) = engine::spawn(agent_loop, jobs, job_rx);
     let mut events_rx = engine.subscribe();
 
@@ -433,6 +487,7 @@ async fn run_tui(
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new();
+    app.set_swarm_roster(&roster);
 
     if let Some(prompt) = initial_prompt {
         app.transcript.push(kaval_tui::state::TranscriptLine::User(prompt.clone()));

@@ -1,4 +1,4 @@
-//! Approval modal (README section 4).
+﻿//! Approval modal (README section 4).
 
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -30,7 +30,7 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "y approve selected   a always for this subcommand   n deny   d view diff",
+        "y approve all   n deny all   d view diff",
         theme::fg(theme::dim()),
     )));
     let p = Paragraph::new(lines).wrap(Wrap { trim: false });

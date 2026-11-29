@@ -148,6 +148,11 @@ fn wire_message(message: &Message) -> Value {
             );
         }
     }
+    if message.role == Role::Tool {
+        if let Some(id) = &message.tool_call_id {
+            value["tool_call_id"] = json!(id);
+        }
+    }
     value
 }
 
@@ -197,6 +202,10 @@ fn parse_completion(value: &Value) -> Result<ChatResponse> {
         } else {
             Some(tool_calls)
         },
+        tool_call_id: message
+            .get("tool_call_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
     };
 
     let finish_reason = choice
@@ -296,6 +305,15 @@ mod tests {
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][1]["content"], "hi");
         assert_eq!(body["tools"][0]["function"]["name"], "search");
+    }
+
+    #[test]
+    fn tool_message_serializes_tool_call_id() {
+        let message = Message::tool("result text", "call_42");
+        let value = wire_message(&message);
+        assert_eq!(value["role"], "tool");
+        assert_eq!(value["tool_call_id"], "call_42");
+        assert_eq!(value["content"], "result text");
     }
 
     #[test]

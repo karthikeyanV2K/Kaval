@@ -18,7 +18,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// Cycles to the next mode in plan → edit → auto order.
+    /// Cycles to the next mode in plan â†’ edit â†’ auto order.
     pub fn next(self) -> Self {
         match self {
             Mode::Plan => Mode::Edit,
@@ -49,7 +49,7 @@ pub enum DockState {
 }
 
 impl DockState {
-    /// Cycles off → compact → expanded → off.
+    /// Cycles off â†’ compact â†’ expanded â†’ off.
     pub fn cycle(self) -> Self {
         match self {
             DockState::Off => DockState::Compact,
@@ -62,8 +62,8 @@ impl DockState {
 /// A background job tracked by the engine.
 #[derive(Debug, Clone)]
 pub struct Job {
-    /// Process id.
-    pub pid: u32,
+    /// Engine-assigned job id (e.g. `job-3` or a bare numeric id).
+    pub id: String,
     /// Command line.
     pub command: String,
     /// Current lifecycle state.
@@ -77,13 +77,33 @@ pub struct Job {
 }
 
 impl Job {
+    /// The job id rendered as `job-N`, regardless of how the engine spelled it.
+    ///
+    /// A bare numeric id (`"3846"`) becomes `job-3846`; an id that already
+    /// carries the `job-` prefix is returned unchanged.
+    pub fn display_id(&self) -> String {
+        if self.id.starts_with("job-") {
+            self.id.clone()
+        } else {
+            format!("job-{}", self.id)
+        }
+    }
+
     /// Returns a short state glyph + word, e.g. `running`.
+    ///
+    /// The spinner glyph is only shown while the job is [`JobState::Running`];
+    /// terminated jobs show a static âœ“/âœ— so no animation leaks into the row.
     pub fn state_label(&self) -> String {
         match &self.state {
-            JobState::Running => "⠹ running".to_string(),
-            JobState::Completed { exit_code } => format!("✓ done ({exit_code})"),
-            JobState::Failed { exit_code } => format!("✗ failed ({exit_code})"),
+            JobState::Running => "â ¹ running".to_string(),
+            JobState::Completed { exit_code } => format!("âœ“ done ({exit_code})"),
+            JobState::Failed { exit_code } => format!("âœ— failed ({exit_code})"),
         }
+    }
+
+    /// Whether the job is still running (and thus should animate).
+    pub fn is_running(&self) -> bool {
+        matches!(self.state, JobState::Running)
     }
 
     /// Exit code if the job has terminated.
@@ -248,11 +268,11 @@ impl AgentState {
     /// Header glyph for this state.
     pub fn glyph(self) -> &'static str {
         match self {
-            AgentState::Running => "⠹",
-            AgentState::Waiting => "○",
+            AgentState::Running => "â ¹",
+            AgentState::Waiting => "â—‹",
             AgentState::NeedsApproval => "?",
-            AgentState::Done => "✓",
-            AgentState::Failed => "✗",
+            AgentState::Done => "âœ“",
+            AgentState::Failed => "âœ—",
         }
     }
 
@@ -265,6 +285,27 @@ impl AgentState {
             AgentState::Done => "done",
             AgentState::Failed => "failed",
         }
+    }
+}
+
+/// One entry in the swarm roster used to build grid panes from the engine's
+/// live agent list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterEntry {
+    /// Agent display name (matches the engine agent id used to tag events).
+    pub name: String,
+    /// Worktree path label shown in the pane footer.
+    pub worktree: String,
+    /// Token budget for this agent.
+    pub token_budget: u64,
+    /// Maximum iterations before the agent is stopped.
+    pub max_iter: u32,
+}
+
+impl RosterEntry {
+    /// Construct a roster entry.
+    pub fn new(name: impl Into<String>, worktree: impl Into<String>, token_budget: u64, max_iter: u32) -> Self {
+        Self { name: name.into(), worktree: worktree.into(), token_budget, max_iter }
     }
 }
 
@@ -349,6 +390,9 @@ pub enum OpOutcome {
     None,
     /// Forward this op to the engine.
     Send(kaval_protocol::Op),
+    /// Forward several ops to the engine (e.g. one `Approve` per pending
+    /// approval when the user resolves the whole modal at once).
+    SendMany(Vec<kaval_protocol::Op>),
 }
 
 /// Static tool catalogue entry (for palette / spec display).

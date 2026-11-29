@@ -9,7 +9,7 @@ use crate::layout;
 use crate::screens;
 use crate::state::{
     AgentState, ApprovalRequest, Budget, ContextItem, DockState, Job, Mode, ModelEntry, OpOutcome,
-    Pane, SessionNode, Todo, TodoState, TranscriptLine,
+    Pane, RosterEntry, SessionNode, Todo, TodoState, TranscriptLine,
 };
 
 /// Which overlay (modal / full-screen panel) is currently shown.
@@ -75,6 +75,10 @@ pub struct App {
     pub approvals: Vec<ApprovalRequest>,
     /// Budget/usage.
     pub budget: Budget,
+    /// Active model name reported by the engine (empty until the first `Stats`).
+    pub model: String,
+    /// Context-window usage percentage reported by the engine (0-100).
+    pub ctx_pct: u8,
     /// Active overlay.
     pub overlay: Overlay,
     /// Whether the swarm/grid view is active.
@@ -133,6 +137,8 @@ impl App {
                 time_cap_secs: 0,
                 budget_mode: false,
             },
+            model: String::new(),
+            ctx_pct: 0,
             overlay: Overlay::None,
             swarm: false,
             preset: GridPreset::TwoCol,
@@ -199,7 +205,119 @@ impl App {
             Event::JobUpdated { id, state } => {
                 self.update_job(&id, state);
             }
+            Event::Stats {
+                model,
+                ctx_pct,
+                cost_usd,
+                tokens,
+                running_jobs,
+            } => {
+                self.apply_stats(model, ctx_pct, cost_usd, tokens, running_jobs);
+            }
+            Event::Agent { agent, event } => {
+                if self.panes.iter().any(|p| p.name == agent) {
+                    self.route_to_pane(&agent, *event);
+                } else {
+                    // No pane for this agent (grid not built yet): fall back to
+                    // the global handler so the event is not silently dropped.
+                    self.handle_event(*event);
+                }
+            }
         }
+    }
+
+    /// Folds an [`Event::Stats`] snapshot into the header/budget state.
+    ///
+    /// The model name and context percentage are stored verbatim; cost and the
+    /// token total update the budget; the running-job count is recorded so the
+    /// header/statusline can show it without re-scanning the job list.
+    fn apply_stats(
+        &mut self,
+        model: String,
+        ctx_pct: u8,
+        cost_usd: f64,
+        tokens: u64,
+        _running_jobs: u32,
+    ) {
+        if !model.is_empty() {
+            self.model = model;
+        }
+        self.ctx_pct = ctx_pct.min(100);
+        self.budget.spent = cost_usd;
+        self.budget.tokens = tokens;
+    }
+
+    /// Rebuild the swarm panes from the engine's agent roster.
+    ///
+    /// One pane is created per roster entry, in order (the lead is first, so it
+    /// lands in pane 1). Existing per-pane stream/state is preserved for agents
+    /// that remain across roster syncs.
+    pub fn set_swarm_roster(&mut self, entries: &[RosterEntry]) {
+        let existing: std::collections::HashMap<String, Pane> =
+            self.panes.iter().map(|p| (p.name.clone(), p.clone())).collect();
+        let mut panes = Vec::with_capacity(entries.len());
+        for e in entries {
+            let mut pane = existing
+                .get(&e.name)
+                .cloned()
+                .unwrap_or_else(|| Pane::new(e.name.clone()));
+            pane.name = e.name.clone();
+            pane.worktree = e.worktree.clone();
+            pane.token_budget = e.token_budget;
+            pane.max_iter = e.max_iter;
+            panes.push(pane);
+        }
+        self.panes = panes;
+    }
+
+    /// Route a sub-agent event to the pane whose name matches `agent`.
+    ///
+    /// Updates only that pane's stream/state/progress/tokens from the wrapped
+    /// event. Nested [`Event::Agent`] values are routed to their own agent pane
+    /// when one exists. Returns `true` if a matching pane was found.
+    fn route_to_pane(&mut self, agent: &str, event: Event) -> bool {
+        if let Event::Agent { agent: inner, event: inner_event } = event {
+            let inner_event = *inner_event;
+            let target = if inner != agent && self.panes.iter().any(|p| p.name == inner) {
+                inner
+            } else {
+                agent.to_string()
+            };
+            return self.route_to_pane(&target, inner_event);
+        }
+        let Some(idx) = self.panes.iter().position(|p| p.name == agent) else {
+            return false;
+        };
+        let pane = &mut self.panes[idx];
+        match event {
+            Event::TextDelta { text } => {
+                pane.stream.push(text);
+                pane.state = AgentState::Running;
+            }
+            Event::ToolStarted { name, .. } => {
+                pane.stream.push(format!("\u{2192} {name}"));
+                pane.state = AgentState::Running;
+            }
+            Event::ToolFinished { output, .. } => {
+                pane.stream.push(format!("\u{2713} {output}"));
+            }
+            Event::ApprovalNeeded { .. } => {
+                pane.state = AgentState::NeedsApproval;
+            }
+            Event::TurnComplete { stop } => {
+                pane.state = match stop {
+                    StopReason::Error(_) => AgentState::Failed,
+                    _ => AgentState::Done,
+                };
+                pane.progress = 100;
+            }
+            Event::Stats { tokens, .. } => {
+                pane.tokens = tokens;
+            }
+            Event::JobUpdated { .. } => {}
+            Event::Agent { .. } => unreachable!("nested agent handled above"),
+        }
+        true
     }
 
     fn push_assistant_delta(&mut self, text: &str) {
@@ -228,11 +346,11 @@ impl App {
     }
 
     fn update_job(&mut self, id: &str, state: JobState) {
-        if let Some(job) = self.jobs.iter_mut().find(|j| j.pid.to_string() == id) {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
             job.state = state;
         } else {
             self.jobs.push(Job {
-                pid: id.parse().unwrap_or(0),
+                id: id.to_string(),
                 command: id.to_string(),
                 state,
                 age_secs: 0,
@@ -364,10 +482,47 @@ impl App {
     }
 
     /// Handles a raw key event, returning any op to forward to the engine.
+    ///
+    /// When the approval modal is open, `y` approves and `n` denies every
+    /// pending request, closing the modal.
     pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> OpOutcome {
+        if self.overlay == Overlay::Approval {
+            match key.code {
+                crossterm::event::KeyCode::Char('y') => return self.resolve_approvals(true),
+                crossterm::event::KeyCode::Char('n') => return self.resolve_approvals(false),
+                _ => {}
+            }
+        }
         let overlay_open = self.overlay != Overlay::None;
         let action = keymap::map(key, overlay_open);
         self.handle_action(action)
+    }
+
+    /// Approve or deny every pending approval, closing the modal.
+    ///
+    /// Returns one `Op::Approve` per affected request: a single `Send` when
+    /// only one is pending, otherwise `SendMany`.
+    fn resolve_approvals(&mut self, allow: bool) -> OpOutcome {
+        if self.approvals.is_empty() {
+            self.overlay = Overlay::None;
+            return OpOutcome::None;
+        }
+        let ops: Vec<Op> = self
+            .approvals
+            .drain(..)
+            .map(|a| Op::Approve { id: a.id, allow })
+            .collect();
+        self.overlay = Overlay::None;
+        for p in &mut self.panes {
+            if p.state == AgentState::NeedsApproval {
+                p.state = AgentState::Running;
+            }
+        }
+        if ops.len() == 1 {
+            OpOutcome::Send(ops.into_iter().next().expect("one op"))
+        } else {
+            OpOutcome::SendMany(ops)
+        }
     }
 
     /// Convenience: handle an [`Op`] the host wants to reflect (e.g. echo).

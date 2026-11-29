@@ -264,7 +264,7 @@ pub enum BudgetStatus {
 }
 
 /// Token budget with a pause threshold (default 85% of the limit).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Budget {
     /// Hard token limit.
     pub limit: u64,
@@ -272,6 +272,8 @@ pub struct Budget {
     pub used: u64,
     /// Percent of `limit` at which the budget pauses (default 85).
     pub pause_pct: u8,
+    /// Accumulated cost in USD.
+    pub cost_usd: f64,
 }
 
 impl Budget {
@@ -281,12 +283,20 @@ impl Budget {
             limit,
             used: 0,
             pause_pct: 85,
+            cost_usd: 0.0,
         }
     }
 
     /// Account for `tokens` more usage.
     pub fn record(&mut self, tokens: u64) {
         self.used = self.used.saturating_add(tokens);
+    }
+
+    /// Account for `usd` more spend.
+    pub fn record_cost(&mut self, usd: f64) {
+        if usd.is_finite() && usd > 0.0 {
+            self.cost_usd += usd;
+        }
     }
 
     /// Current budget status.

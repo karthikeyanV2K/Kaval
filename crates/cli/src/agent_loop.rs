@@ -1,33 +1,49 @@
 //! Agent loop: manages turn execution, tool calls, and provider interaction.
+//!
+//! The loop consumes the provider's [`Provider::stream`] and forwards every
+//! [`Event`] to the engine channel the moment it is produced: assistant text
+//! is emitted as incremental [`Event::TextDelta`]s and each tool completion is
+//! emitted as an [`Event::ToolFinished`] as soon as that call finishes.
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use futures::future::BoxFuture;
+use futures::StreamExt;
 use kaval_context::{Budget, Compactor, ContextKind, Inspector};
-use kaval_core::scheduler::{CancellationToken, LockTable, ToolCx, ToolOut, run_turn, Call};
+use kaval_core::scheduler::{
+    run_turn_streaming_gated, CancellationToken, Completion, LockTable, ToolCx, ToolOut, Call,
+};
+use kaval_core::approval::{
+    ApprovalGate, ApprovalNotify, ApprovalPolicy, ApprovalRegistry, SandboxApprovalPolicy,
+};
 use kaval_hooks::{HookEngine, HookEvent};
-use kaval_protocol::{Event, StopReason};
+use kaval_jobs::JobManager;
+use kaval_protocol::{Event, JobState, StopReason};
 use kaval_providers::{
-    failover::{RetryPolicy, failover},
     provider::Provider,
-    types::{ChatRequest, ChatResponse, Message, Role as ProviderRole, ToolCall},
+    types::{ChatRequest, ChatResponse, Message, Role as ProviderRole, StreamEvent, ToolCall},
 };
 use kaval_sandbox::Sandbox;
 use kaval_session::EventLog;
-use kaval_subagents::{PlanGate, Swarm};
+use kaval_subagents::{PlanGate, Role, SubAgent, Swarm};
 use kaval_tools::Registry as ToolsRegistry;
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tracing::info;
 
 /// Handle to the agent loop for external control.
 #[derive(Clone)]
+#[allow(dead_code)]
 pub struct AgentLoopHandle {
     cancel_token: Arc<CancellationToken>,
 }
 
 impl AgentLoopHandle {
     /// Cancel the current turn.
+    #[allow(dead_code)]
     pub fn cancel(&self) {
         self.cancel_token.cancel();
     }
@@ -35,25 +51,27 @@ impl AgentLoopHandle {
 
 /// Result of a single turn.
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct TurnResult {
     pub events: Vec<Event>,
     pub stop_reason: StopReason,
 }
 
 /// Main agent loop that orchestrates the LLM, tools, and state.
+#[allow(dead_code)]
 pub struct AgentLoop {
     /// Tool registry
     tool_registry: ToolsRegistry,
     /// Provider chain with failover
     providers: Vec<Arc<dyn Provider>>,
-    /// Retry policy for provider calls
-    retry_policy: RetryPolicy,
     /// Session event log
     event_log: EventLog,
     /// Context inspector
     inspector: Inspector,
     /// Token budget
     budget: Budget,
+    /// Background job manager (source of the running-job count).
+    job_manager: JobManager,
     /// Sandbox for tool execution
     sandbox: Box<dyn Sandbox>,
     /// Subagent swarm
@@ -70,6 +88,10 @@ pub struct AgentLoop {
     sink: Option<tokio::sync::broadcast::Sender<Event>>,
     /// Lock table for tool scheduling
     lock_table: LockTable,
+    /// Shared registry of pending tool approvals.
+    approval_registry: ApprovalRegistry,
+    /// Maximum time to wait for an approval decision.
+    approval_timeout: Duration,
     /// Conversation history
     messages: Vec<Message>,
     /// System prompt
@@ -82,27 +104,30 @@ pub struct AgentLoop {
 
 impl AgentLoop {
     /// Create a new agent loop.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         tool_registry: ToolsRegistry,
         providers: Vec<Arc<dyn Provider>>,
         event_log: EventLog,
         inspector: Inspector,
         budget: Budget,
+        job_manager: JobManager,
         sandbox: Box<dyn Sandbox>,
         swarm: Swarm,
         plan_gate: PlanGate,
         hook_engine: HookEngine,
         workspace: PathBuf,
+        model: String,
     ) -> Self {
         let system_prompt = build_system_prompt();
 
         Self {
             tool_registry,
             providers,
-            retry_policy: RetryPolicy::default(),
             event_log,
             inspector,
             budget,
+            job_manager,
             sandbox,
             swarm,
             plan_gate,
@@ -111,42 +136,32 @@ impl AgentLoop {
             turn_cancel: CancellationToken::new(),
             sink: None,
             lock_table: LockTable::new(),
+            approval_registry: ApprovalRegistry::new(),
+            approval_timeout: Duration::from_secs(60),
             messages: Vec::new(),
             system_prompt,
-            model: String::new(),
+            model,
             max_tokens: 4096,
         }
     }
 
+    /// Clone of the shared approval registry used to route `Op::Approve`.
+    pub fn approval_registry(&self) -> ApprovalRegistry {
+        self.approval_registry.clone()
+    }
+
+    /// Override the approval wait timeout (in seconds).
+    pub fn with_approval_timeout(mut self, secs: u64) -> Self {
+        self.approval_timeout = Duration::from_secs(secs);
+        self
+    }
+
     /// Get a handle to control the agent loop.
+    #[allow(dead_code)]
     pub fn handle(&self) -> AgentLoopHandle {
         AgentLoopHandle {
             cancel_token: Arc::new(self.turn_cancel.clone()),
         }
-    }
-
-    /// Stream every event to `tx` as it is produced.
-    pub fn set_sink(&mut self, tx: tokio::sync::broadcast::Sender<Event>) {
-        self.sink = Some(tx);
-    }
-
-    fn emit(&self, event: &Event) {
-        if let Some(tx) = &self.sink {
-            let _ = tx.send(event.clone());
-        }
-    }
-
-    /// Record an event: stream it live and keep it for the return value.
-    fn push_ev(&self, v: &mut Vec<Event>, event: Event) {
-        self.emit(&event);
-        v.push(event);
-    }
-
-    /// Arm a fresh cancellation token and return a handle to it. Call before
-    /// `turn_inner` so the handle stays valid while the turn runs.
-    pub fn begin_turn(&mut self) -> AgentLoopHandle {
-        self.turn_cancel = CancellationToken::new();
-        self.handle()
     }
 
     /// Cancel the current turn.
@@ -154,15 +169,148 @@ impl AgentLoop {
         self.turn_cancel.cancel();
     }
 
-    /// Execute a single turn with the given user input.
+    /// Stream every event to `tx` as it is produced (engine mode).
+    pub fn set_sink(&mut self, tx: tokio::sync::broadcast::Sender<Event>) {
+        self.sink = Some(tx);
+    }
+
+    /// Arm a fresh cancellation token and return a handle to it. Call before
+    /// [`AgentLoop::turn_inner`] so the handle stays valid while the turn runs.
+    pub fn begin_turn(&mut self) -> AgentLoopHandle {
+        self.turn_cancel = CancellationToken::new();
+        self.handle()
+    }
+
+    /// Builds an [`Event::Stats`] snapshot from the live engine state.
+    ///
+    /// The model name comes from the active target model, the context
+    /// percentage and token/cost totals from the [`Budget`]/[`Inspector`], and
+    /// the running-job count from the [`JobManager`].
+    fn stats_event(&self) -> Event {
+        let ctx_pct = self.budget.pct_used();
+        let running_jobs = self
+            .job_manager
+            .list()
+            .iter()
+            .filter(|j| matches!(j.state, JobState::Running))
+            .count() as u32;
+        Event::Stats {
+            model: self.model.clone(),
+            ctx_pct,
+            cost_usd: self.budget.cost_usd,
+            tokens: self.budget.used,
+            running_jobs,
+        }
+    }
+
+
+    /// The swarm roster as TUI pane entries (lead first, then the rest).
+    ///
+    /// The frontend builds one grid pane per entry; tagged [`Event::Agent`]
+    /// values are routed to the pane whose name matches the agent.
+    pub fn roster(&self) -> Vec<kaval_tui::RosterEntry> {
+        self.swarm
+            .agents()
+            .into_iter()
+            .map(|a| {
+                let worktree = a
+                    .spec
+                    .worktree
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "main".to_string());
+                kaval_tui::RosterEntry::new(
+                    a.spec.name,
+                    worktree,
+                    a.spec.token_budget,
+                    self.swarm.limits().max_iterations,
+                )
+            })
+            .collect()
+    }
+
+    /// Spawn one tagged turn per non-lead swarm agent.
+    ///
+    /// Each builder/reviewer/explorer runs concurrently against the primary
+    /// provider; every event it produces is wrapped in [`Event::Agent`] tagged
+    /// with the agent's name and forwarded on `tx`. The returned handle
+    /// resolves once every sub-agent turn has finished. The lead's own events
+    /// are emitted untagged by [`AgentLoop::turn_streaming`] (pane 1).
+    pub fn spawn_swarm_tasks(
+        &self,
+        tx: mpsc::Sender<Event>,
+        prompt: String,
+    ) -> tokio::task::JoinHandle<()> {
+        let providers = self.providers.clone();
+        let model = self.model.clone();
+        let agents: Vec<SubAgent> = self
+            .swarm
+            .agents()
+            .into_iter()
+            .filter(|a| a.spec.role != Role::Lead)
+            .collect();
+        tokio::spawn(async move {
+            let mut set = JoinSet::new();
+            for agent in agents {
+                let Some(provider) = providers.first().cloned() else {
+                    continue;
+                };
+                let name = agent.spec.name.clone();
+                let worktree = agent.spec.worktree.clone();
+                let sub_prompt = build_subagent_prompt(&prompt, &name, worktree.as_deref());
+                let tx = tx.clone();
+                let model = model.clone();
+                set.spawn(async move {
+                    if let Err(e) = run_subagent_turn(provider, model, name, sub_prompt, tx).await {
+                        info!("subagent turn error: {e}");
+                    }
+                });
+            }
+            while set.join_next().await.is_some() {}
+        })
+    }
+
+    /// Execute a single turn with the given user input, returning every event.
+    ///
+    /// Arms a fresh cancellation token via [`AgentLoop::begin_turn`] and drives
+    /// the turn through [`AgentLoop::turn_inner`], collecting every event.
+    #[allow(dead_code)]
     pub async fn turn(&mut self, user_text: String) -> Result<Vec<Event>> {
         self.begin_turn();
         self.turn_inner(user_text).await
     }
 
-    /// Like `turn` but keeps the cancellation token armed by `begin_turn`.
+    /// Drive one turn, streaming every [`Event`] to the engine sink (when set)
+    /// and returning the collected events.
+    ///
+    /// This is the entry point the engine task calls after
+    /// [`AgentLoop::begin_turn`] has armed the cancellation token. Events are
+    /// forwarded from an internal channel to the broadcast sink so a frontend
+    /// that only holds the sink still observes the full stream.
     pub async fn turn_inner(&mut self, user_text: String) -> Result<Vec<Event>> {
+        let (tx, mut rx) = mpsc::channel::<Event>(64);
+        let sink = self.sink.clone();
+        let collector = tokio::spawn(async move {
+            let mut events = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                if let Some(sink) = &sink {
+                    let _ = sink.send(ev.clone());
+                }
+                events.push(ev);
+            }
+            events
+        });
+        self.turn_streaming(user_text, tx).await?;
+        Ok(collector.await.unwrap_or_default())
+    }
 
+    /// Execute a single turn, streaming each [`Event`] to `tx` as it is produced.
+    ///
+    /// Assistant text is emitted as incremental [`Event::TextDelta`]s straight
+    /// from the provider stream, and each tool call's completion is emitted as
+    /// an [`Event::ToolFinished`] the instant that call finishes (not after the
+    /// whole batch). The channel is closed when the turn ends.
+    pub async fn turn_streaming(&mut self, user_text: String, tx: mpsc::Sender<Event>) -> Result<()> {
         // Add user message to conversation
         self.messages.push(Message::user(user_text.clone()));
 
@@ -171,23 +319,27 @@ impl AgentLoop {
         let _user_id = self.inspector.add(ContextKind::Transcript, user_tokens);
         self.budget.record(user_tokens);
 
-        // Record event
-        let event = Event::TextDelta { text: user_text };
-        self.event_log.append(event.clone());
+        // Emit an initial stats snapshot so the header shows the model at once.
+        self.emit_to(&tx, self.stats_event()).await;
+
+        // Record the user's message in the session log.
+        self.event_log
+            .append(Event::TextDelta { text: user_text });
 
         // Run the turn loop
-        let mut all_events = Vec::new();
         let mut iteration = 0;
         const MAX_ITERATIONS: u32 = 10;
 
         loop {
             if self.turn_cancel.is_cancelled() {
-                self.push_ev(&mut all_events, Event::TurnComplete { stop: StopReason::Cancelled });
+                self.emit_to(&tx, Event::TurnComplete { stop: StopReason::Cancelled })
+                    .await;
                 break;
             }
 
             if iteration >= MAX_ITERATIONS {
-                self.push_ev(&mut all_events, Event::TurnComplete { stop: StopReason::MaxIterations });
+                self.emit_to(&tx, Event::TurnComplete { stop: StopReason::MaxIterations })
+                    .await;
                 break;
             }
 
@@ -196,16 +348,16 @@ impl AgentLoop {
             // Build chat request
             let request = self.build_request().await?;
 
-            // Call provider with failover
-            let response = match self.call_provider(&request).await {
+            // Stream the provider response, emitting text deltas as they arrive.
+            let response = match self.stream_provider(&request, &tx).await {
                 Ok(r) => r,
                 Err(e) => {
                     let err_event = Event::TurnComplete {
                         stop: StopReason::Error(e.to_string()),
                     };
-                    self.push_ev(&mut all_events, err_event.clone());
-                    self.event_log.append(err_event);
-                    return Ok(all_events);
+                    self.event_log.append(err_event.clone());
+                    let _ = tx.send(err_event).await;
+                    return Ok(());
                 }
             };
 
@@ -218,33 +370,40 @@ impl AgentLoop {
             let _assistant_id = self.inspector.add(ContextKind::Transcript, assistant_tokens);
             self.budget.record(assistant_tokens);
 
-            // Record text delta
-            if !assistant_msg.content.is_empty() {
-                let event = Event::TextDelta { text: assistant_msg.content.clone() };
-                self.push_ev(&mut all_events, event.clone());
-                self.event_log.append(event);
+            // Account real provider-reported usage/cost when available.
+            if let Some(usage) = response.usage {
+                self.budget.record_cost(estimate_cost_usd(usage.total));
+                let ev = self.stats_event();
+                self.event_log.append(ev.clone());
+                let _ = tx.send(ev).await;
             }
 
             // Handle tool calls
             if let Some(tool_calls) = &assistant_msg.tool_calls {
                 if !tool_calls.is_empty() {
-                    let tool_events = self.execute_tool_calls(tool_calls).await?;
-                    all_events.extend(tool_events);
+                    self.execute_tool_calls(tool_calls, &tx).await?;
 
                     // Check if turn should continue
-                    let has_tool_calls = assistant_msg.tool_calls.as_ref().map(|c| !c.is_empty()).unwrap_or(false);
+                    let has_tool_calls = assistant_msg
+                        .tool_calls
+                        .as_ref()
+                        .map(|c| !c.is_empty())
+                        .unwrap_or(false);
                     if !has_tool_calls {
-                        self.push_ev(&mut all_events, Event::TurnComplete { stop: StopReason::EndTurn });
+                        self.emit_to(&tx, Event::TurnComplete { stop: StopReason::EndTurn })
+                            .await;
                         break;
                     }
                 } else {
                     // No tool calls, turn ends
-                    self.push_ev(&mut all_events, Event::TurnComplete { stop: StopReason::EndTurn });
+                    self.emit_to(&tx, Event::TurnComplete { stop: StopReason::EndTurn })
+                        .await;
                     break;
                 }
             } else {
                 // No tool calls, turn ends
-                self.push_ev(&mut all_events, Event::TurnComplete { stop: StopReason::EndTurn });
+                self.emit_to(&tx, Event::TurnComplete { stop: StopReason::EndTurn })
+                    .await;
                 break;
             }
 
@@ -252,7 +411,13 @@ impl AgentLoop {
             self.compact_context().await?;
         }
 
-        Ok(all_events)
+        Ok(())
+    }
+
+    /// Append `ev` to the session log and forward it on `tx`.
+    async fn emit_to(&self, tx: &mpsc::Sender<Event>, ev: Event) {
+        self.event_log.append(ev.clone());
+        let _ = tx.send(ev).await;
     }
 
     /// Build the chat request for the provider.
@@ -305,15 +470,110 @@ impl AgentLoop {
         result
     }
 
-    /// Call the provider with failover.
-    async fn call_provider(&self, request: &ChatRequest) -> Result<ChatResponse> {
-        let response = failover(&self.providers, request, &self.retry_policy).await?;
-        Ok(response)
+    /// Stream a provider completion, forwarding text deltas on `tx` as they
+    /// arrive and returning the assembled [`ChatResponse`].
+    ///
+    /// Providers are tried in order; the first stream that opens wins. Tool-call
+    /// fragments are accumulated per id and attached to the returned message.
+    async fn stream_provider(
+        &self,
+        request: &ChatRequest,
+        tx: &mpsc::Sender<Event>,
+    ) -> Result<ChatResponse> {
+        let mut last_err = None;
+        for provider in &self.providers {
+            match provider.stream(request).await {
+                Ok(stream) => return self.consume_stream(stream, tx).await,
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err
+            .unwrap_or_else(|| kaval_providers::ProviderError::Unsupported("no provider available".into()))
+            .into())
     }
 
-    /// Execute tool calls from the assistant.
-    async fn execute_tool_calls(&mut self, tool_calls: &[ToolCall]) -> Result<Vec<Event>> {
-        let mut events = Vec::new();
+    /// Consume a provider stream, emitting [`Event::TextDelta`] per fragment.
+    async fn consume_stream(
+        &self,
+        stream: kaval_providers::provider::EventStream,
+        tx: &mpsc::Sender<Event>,
+    ) -> Result<ChatResponse> {
+        let mut content = String::new();
+        // Tool-call fragments keyed by id, preserving first-seen order.
+        let mut tool_order: Vec<String> = Vec::new();
+        let mut tool_fragments: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
+        let mut usage = None;
+        let finish_reason = None;
+
+        let mut stream = stream;
+        while let Some(item) = stream.next().await {
+            match item? {
+                StreamEvent::TextDelta(delta) => {
+                    content.push_str(&delta);
+                    let ev = Event::TextDelta { text: delta };
+                    self.event_log.append(ev.clone());
+                    let _ = tx.send(ev).await;
+                }
+                StreamEvent::ToolCallDelta {
+                    id,
+                    name,
+                    args_fragment,
+                } => {
+                    if !tool_fragments.contains_key(&id) {
+                        tool_order.push(id.clone());
+                        tool_fragments.insert(id.clone(), (String::new(), String::new()));
+                    }
+                    let entry = tool_fragments.get_mut(&id).expect("just inserted");
+                    if !name.is_empty() {
+                        entry.0 = name;
+                    }
+                    entry.1.push_str(&args_fragment);
+                }
+                StreamEvent::Done(u) => {
+                    usage = Some(u);
+                }
+            }
+        }
+
+        let tool_calls = if tool_order.is_empty() {
+            None
+        } else {
+            Some(
+                tool_order
+                    .into_iter()
+                    .map(|id| {
+                        let (name, args) = tool_fragments.remove(&id).expect("present");
+                        ToolCall {
+                            id,
+                            name,
+                            arguments: args,
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        let message = Message {
+            role: ProviderRole::Assistant,
+            content,
+            tool_calls,
+            tool_call_id: None,
+        };
+
+        Ok(ChatResponse {
+            message,
+            finish_reason,
+            usage,
+        })
+    }
+
+    /// Execute tool calls from the assistant, streaming each completion.
+    async fn execute_tool_calls(
+        &mut self,
+        tool_calls: &[ToolCall],
+        tx: &mpsc::Sender<Event>,
+    ) -> Result<()> {
         let mut calls = Vec::new();
 
         // Build calls
@@ -329,7 +589,10 @@ impl AgentLoop {
         }
 
         // Store call info for later use (since calls will be moved)
-        let call_infos: Vec<(String, String, serde_json::Value)> = calls.iter().map(|c| (c.id.clone(), c.name.clone(), c.args.clone())).collect();
+        let call_infos: Vec<(String, String, serde_json::Value)> = calls
+            .iter()
+            .map(|c| (c.id.clone(), c.name.clone(), c.args.clone()))
+            .collect();
 
         // Run pre-tool-use hooks
         for call in &calls {
@@ -340,62 +603,109 @@ impl AgentLoop {
             let result = self.hook_engine.run(HookEvent::PreToolUse, &payload).await;
             if !result.allow {
                 let error = result.reason.unwrap_or_else(|| "blocked by hook".to_string());
-                self.push_ev(&mut events, Event::ToolFinished {
-                    id: call.id.clone(),
-                    output: format!("Blocked: {}", error),
-                });
-                return Ok(events);
+                self.emit_to(
+                    tx,
+                    Event::ToolFinished {
+                        id: call.id.clone(),
+                        output: format!("Blocked: {}", error),
+                    },
+                )
+                .await;
+                return Ok(());
             }
         }
 
-        // Execute tools via scheduler - need to convert ToolsRegistry to kaval_core::Registry
-        for (id, name, _) in &call_infos {
-            let ev = Event::ToolStarted { id: id.clone(), name: name.clone() };
-            self.emit(&ev);
+        // Announce every call up front so the frontend can pair rows by id.
+        for (call_id, call_name, _) in &call_infos {
+            self.emit_to(
+                tx,
+                Event::ToolStarted {
+                    id: call_id.clone(),
+                    name: call_name.clone(),
+                },
+            )
+            .await;
         }
+
+        // Execute tools via the streaming scheduler.
         let core_registry = self.convert_tool_registry();
-        let tool_outs = run_turn(calls, &core_registry, &self.lock_table, self.turn_cancel.clone()).await?;
+        let locks = self.lock_table.clone();
+        let cancel = self.turn_cancel.clone();
+        let (done_tx, mut done_rx) = mpsc::channel::<Completion>(calls.len().max(1));
+        // Gate non-read-only calls behind approval unless the sandbox is full access.
+        let full_access = self.sandbox.mode() == kaval_sandbox::SandboxMode::FullAccess;
+        let policy: Arc<dyn ApprovalPolicy> = Arc::new(SandboxApprovalPolicy::new(full_access));
+        let notify_tx = tx.clone();
+        let notify: ApprovalNotify = Arc::new(move |id, tool, summary| {
+            let _ = notify_tx.try_send(Event::ApprovalNeeded { id, tool, summary });
+        });
+        let gate = ApprovalGate::new(
+            policy,
+            self.approval_registry.clone(),
+            notify,
+            self.approval_timeout,
+        );
+        let handle = tokio::spawn(async move {
+            run_turn_streaming_gated(calls, &core_registry, &locks, cancel, done_tx, Some(gate)).await
+        });
 
-        // Process results
-        for (i, call_out) in tool_outs.iter().enumerate() {
-            let (call_id, call_name, call_args) = &call_infos[i];
+        // Forward each completion the moment it arrives.
+        while let Some(completion) = done_rx.recv().await {
+            self.record_completion(completion, &call_infos, tx).await;
+        }
+        // Surface any scheduler error (all completions already forwarded).
+        handle.await.map_err(|e| anyhow::anyhow!(e.to_string()))??;
 
-            // Return value only: ToolStarted was already streamed live before the run.
-            events.push(Event::ToolStarted {
-                id: call_id.clone(),
-                name: call_name.clone(),
-            });
+        Ok(())
+    }
 
-            // Add tool output to conversation
-            let tool_msg = Message {
-                role: ProviderRole::Tool,
-                content: call_out.output.clone(),
-                tool_calls: None,
-            };
-            self.messages.push(tool_msg);
+    /// Record one tool completion: conversation, context, stats, event, hooks.
+    async fn record_completion(
+        &mut self,
+        completion: Completion,
+        call_infos: &[(String, String, serde_json::Value)],
+        tx: &mpsc::Sender<Event>,
+    ) {
+        let call_id = completion.id;
+        let call_out = completion.out;
 
-            // Add to context
-            let tool_tokens = estimate_tokens(&call_out.output) as u64;
-            let _tool_id = self.inspector.add(ContextKind::ToolOutput, tool_tokens);
-            self.budget.record(tool_tokens);
+        let call_info = call_infos
+            .iter()
+            .find(|(id, _, _)| *id == call_id)
+            .cloned()
+            .unwrap_or_else(|| (call_id.clone(), "tool".to_string(), serde_json::json!({})));
+        let (_id, call_name, call_args) = call_info;
 
-            // Record tool finished
-            self.push_ev(&mut events, Event::ToolFinished {
+        // Add tool output to conversation
+        let tool_msg = Message::tool(call_out.output.clone(), call_id.clone());
+        self.messages.push(tool_msg);
+
+        // Add to context
+        let tool_tokens = estimate_tokens(&call_out.output) as u64;
+        let _tool_id = self.inspector.add(ContextKind::ToolOutput, tool_tokens);
+        self.budget.record(tool_tokens);
+        let ev = self.stats_event();
+        self.event_log.append(ev.clone());
+        let _ = tx.send(ev).await;
+
+        // Record tool finished
+        self.emit_to(
+            tx,
+            Event::ToolFinished {
                 id: call_id.clone(),
                 output: call_out.output.clone(),
-            });
+            },
+        )
+        .await;
 
-            // Run post-tool-use hooks
-            let payload = serde_json::json!({
-                "tool": call_name,
-                "args": call_args,
-                "output": call_out.output,
-                "error": call_out.error,
-            });
-            let _ = self.hook_engine.run(HookEvent::PostToolUse, &payload).await;
-        }
-
-        Ok(events)
+        // Run post-tool-use hooks
+        let payload = serde_json::json!({
+            "tool": call_name,
+            "args": call_args,
+            "output": call_out.output,
+            "error": call_out.error,
+        });
+        let _ = self.hook_engine.run(HookEvent::PostToolUse, &payload).await;
     }
 
     /// Convert kaval_tools::Registry to kaval_core::scheduler::Registry
@@ -456,7 +766,7 @@ impl kaval_core::Tool for ToolAdapter {
             // Create fresh context and cancel token inside the async block
             let tools_cx = kaval_tools::ToolCx::new();
             let tools_cancel = kaval_tools::CancellationToken::new();
-            
+
             let out = inner.run(args, &tools_cx, tools_cancel).await;
             ToolOut {
                 output: out.output,
@@ -486,3 +796,221 @@ Think step by step. Be concise and precise."#.to_string()
 fn estimate_tokens(text: &str) -> usize {
     (text.len() + 3) / 4
 }
+
+/// Rough cost estimate in USD for `tokens` billed tokens.
+///
+/// Uses a flat $0.30 per 1M tokens placeholder until per-model pricing is
+/// wired in; kept deliberately simple so the statusline shows a real,
+/// non-zero figure that grows with usage.
+fn estimate_cost_usd(tokens: u64) -> f64 {
+    tokens as f64 * 0.30 / 1_000_000.0
+}
+
+/// Run a single sub-agent turn against `provider`, tagging every event with
+/// `agent` before forwarding it on `tx`.
+async fn run_subagent_turn(
+    provider: Arc<dyn Provider>,
+    model: String,
+    agent: String,
+    prompt: String,
+    tx: mpsc::Sender<Event>,
+) -> Result<()> {
+    let request = ChatRequest::new(model).with_message(Message::user(prompt));
+    let mut stream = provider.stream(&request).await?;
+    while let Some(item) = stream.next().await {
+        match item? {
+            StreamEvent::TextDelta(delta) => {
+                tag_agent_event(&tx, &agent, Event::TextDelta { text: delta });
+            }
+            StreamEvent::ToolCallDelta { .. } => {}
+            StreamEvent::Done(_) => {}
+        }
+    }
+    tag_agent_event(&tx, &agent, Event::TurnComplete { stop: StopReason::EndTurn });
+    Ok(())
+}
+
+/// Wrap `event` in [`Event::Agent`] tagged with `agent` and forward on `tx`.
+fn tag_agent_event(tx: &mpsc::Sender<Event>, agent: &str, event: Event) {
+    let _ = tx.try_send(Event::Agent {
+        agent: agent.to_string(),
+        event: Box::new(event),
+    });
+}
+
+/// Build the per-sub-agent prompt, naming the agent and (when present) its
+/// worktree so the sub-agent knows where it is working.
+fn build_subagent_prompt(base: &str, agent: &str, worktree: Option<&std::path::Path>) -> String {
+    match worktree {
+        Some(wt) => format!(
+            "You are sub-agent `{agent}`, working in worktree {}.\n\nTask: {base}",
+            wt.display()
+        ),
+        None => format!("You are sub-agent `{agent}`.\n\nTask: {base}"),
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use kaval_providers::provider::EventStream;
+    use kaval_providers::types::Usage;
+    use kaval_providers::Result as ProviderResult;
+    use kaval_subagents::{AgentSpec, Limits};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A provider that streams a fixed script of deltas, one per `stream()` call.
+    struct ScriptedProvider {
+        deltas: Vec<&'static str>,
+        streams: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Provider for ScriptedProvider {
+        fn id(&self) -> &str {
+            "scripted"
+        }
+
+        async fn complete(&self, _req: &ChatRequest) -> ProviderResult<ChatResponse> {
+            Ok(ChatResponse {
+                message: Message::assistant(self.deltas.concat()),
+                finish_reason: Some("stop".into()),
+                usage: None,
+            })
+        }
+
+        async fn stream(&self, _req: &ChatRequest) -> ProviderResult<EventStream> {
+            self.streams.fetch_add(1, Ordering::SeqCst);
+            let items: Vec<ProviderResult<StreamEvent>> = self
+                .deltas
+                .iter()
+                .map(|d| Ok(StreamEvent::TextDelta((*d).to_string())))
+                .chain(std::iter::once(Ok(StreamEvent::Done(Usage {
+                    prompt: 1,
+                    completion: 1,
+                    total: 2,
+                }))))
+                .collect();
+            Ok(Box::pin(futures::stream::iter(items)))
+        }
+    }
+
+    fn test_loop(provider: Arc<dyn Provider>) -> AgentLoop {
+        let job_manager = JobManager::new(std::env::temp_dir().join("kaval-test-jobs"));
+        let registry = ToolsRegistry::with_job_manager(Arc::new(job_manager.clone()));
+        let sandbox = kaval_sandbox::create(
+            kaval_sandbox::SandboxMode::WorkspaceWrite,
+            std::env::temp_dir(),
+        );
+        AgentLoop::new(
+            registry,
+            vec![provider],
+            EventLog::new(),
+            Inspector::new(),
+            Budget::new(100_000),
+            job_manager,
+            sandbox,
+            Swarm::new(Limits::default()),
+            PlanGate::new(),
+            HookEngine::new(),
+            std::env::temp_dir(),
+            "test-model".to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn streamed_reply_emits_multiple_text_deltas() {
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider {
+            deltas: vec!["Hello", ", ", "world", "!"],
+            streams: Arc::new(AtomicUsize::new(0)),
+        });
+        let mut agent = test_loop(provider);
+
+        let (tx, mut rx) = mpsc::channel(64);
+        agent.turn_streaming("hi".to_string(), tx).await.unwrap();
+
+        let mut deltas = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::TextDelta { text } = ev {
+                deltas.push(text);
+            }
+        }
+
+        assert_eq!(deltas, vec!["Hello", ", ", "world", "!"]);
+        assert!(deltas.len() > 1, "stream must yield multiple deltas");
+    }
+
+    #[tokio::test]
+    async fn turn_collects_streamed_deltas() {
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider {
+            deltas: vec!["a", "b", "c"],
+            streams: Arc::new(AtomicUsize::new(0)),
+        });
+        let mut agent = test_loop(provider);
+        let events = agent.turn("go".to_string()).await.unwrap();
+        let text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "abc");
+    }
+
+    #[tokio::test]
+    async fn spawn_swarm_emits_per_agent_tagged_events() {
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider {
+            deltas: vec!["work ", "done"],
+            streams: Arc::new(AtomicUsize::new(0)),
+        });
+        let job_manager = JobManager::new(std::env::temp_dir().join("kaval-test-jobs-swarm"));
+        let registry = ToolsRegistry::with_job_manager(Arc::new(job_manager.clone()));
+        let sandbox = kaval_sandbox::create(
+            kaval_sandbox::SandboxMode::WorkspaceWrite,
+            std::env::temp_dir(),
+        );
+        let swarm = Swarm::new(Limits::default());
+        swarm
+            .spawn(AgentSpec::new("lead", Role::Lead, "test-model", 100_000))
+            .unwrap();
+        swarm
+            .spawn(AgentSpec::new("builder-1", Role::Builder, "test-model", 100_000))
+            .unwrap();
+        swarm
+            .spawn(AgentSpec::new("builder-2", Role::Builder, "test-model", 100_000))
+            .unwrap();
+        let agent = AgentLoop::new(
+            registry,
+            vec![provider],
+            EventLog::new(),
+            Inspector::new(),
+            Budget::new(100_000),
+            job_manager,
+            sandbox,
+            swarm,
+            PlanGate::new(),
+            HookEngine::new(),
+            std::env::temp_dir(),
+            "test-model".to_string(),
+        );
+
+        let (tx, mut rx) = mpsc::channel(256);
+        let handle = agent.spawn_swarm_tasks(tx, "build the feature".to_string());
+        handle.await.unwrap();
+
+        let mut seen: std::collections::HashSet<String> = Default::default();
+        let mut tagged = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::Agent { agent, event } = ev {
+                tagged += 1;
+                seen.insert(agent);
+                // Inner events are real sub-agent events (text or turn end).
+                assert!(matches!(*event, Event::TextDelta { .. } | Event::TurnComplete { .. }));
+            }
+        }
+        assert!(tagged > 0, "expected tagged sub-agent events");
+        assert!(seen.contains("builder-1"), "builder-1 events missing: {seen:?}");
+        assert!(seen.contains("builder-2"), "builder-2 events missing: {seen:?}");
+        assert!(!seen.contains("lead"), "the lead must not run as a sub-agent");
+    }}

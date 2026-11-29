@@ -26,15 +26,23 @@ fn render_header(app: &crate::App, frame: &mut Frame, area: Rect) {
     if area.height == 0 {
         return;
     }
-    let model = app
-        .models
-        .iter()
-        .find(|m| !m.stale)
-        .map(|m| format!("{} ({})", m.name, m.provider))
-        .unwrap_or_else(|| "no model".to_string());
-    let ctx_pct = (app.budget.token_frac() * 100.0).round() as u32;
+    let model = if app.model.is_empty() {
+        app.models
+            .iter()
+            .find(|m| !m.stale)
+            .map(|m| format!("{} ({})", m.name, m.provider))
+            .unwrap_or_else(|| "no model".to_string())
+    } else {
+        app.model.clone()
+    };
     let left = format!("{} kaval - ~/proj - main - {} ", glyph::AGENT, model);
-    let right = format!(" ctx {}%   {} ", ctx_pct, app.budget.money());
+    let right = format!(
+        " ctx {}%   {}   {} tok   jobs {} ",
+        app.ctx_pct,
+        app.budget.money(),
+        app.budget.tokens / 1000,
+        app.running_jobs(),
+    );
     let spans = vec![
         Span::styled(left, theme::bold_fg(theme::accent())),
         Span::styled(right, theme::fg(theme::dim())),
@@ -100,7 +108,7 @@ fn render_compact_dock(app: &crate::App, frame: &mut Frame, area: Rect) {
         .iter()
         .find(|j| matches!(j.state, kaval_protocol::JobState::Running));
     let job_str = job
-        .map(|j| format!("{} {}  pid {}  {:02}:{:02}", theme::spinner(app.tick), j.command, j.pid, j.age_secs / 60, j.age_secs % 60))
+        .map(|j| format!("{} {}  {}  {:02}:{:02}", theme::spinner(app.tick), j.command, j.display_id(), j.age_secs / 60, j.age_secs % 60))
         .unwrap_or_else(|| "no jobs".to_string());
     let row1 = Line::from(vec![
         Span::styled(timeline, theme::fg(theme::accent())),
@@ -179,8 +187,13 @@ fn render_jobs_section(app: &crate::App, frame: &mut Frame, area: Rect) {
     }
     let mut lines = vec![Line::from(Span::styled("JOBS", theme::bold_fg(theme::accent())))];
     for j in &app.jobs {
+        let glyph = if j.is_running() {
+            theme::spinner(app.tick)
+        } else {
+            " "
+        };
         lines.push(Line::from(vec![
-            Span::styled(format!("{} {} ", theme::spinner(app.tick), j.pid), theme::fg(theme::accent())),
+            Span::styled(format!("{} {} ", glyph, j.display_id()), theme::fg(theme::accent())),
             Span::raw(format!("{}  {}  ", j.command, j.state_label())),
             Span::styled(
                 format!("{:02}:{:02}", j.age_secs / 60, j.age_secs % 60),
@@ -197,7 +210,7 @@ fn render_poll(app: &crate::App, frame: &mut Frame, area: Rect) {
     }
     let running = app.jobs.iter().find(|j| matches!(j.state, kaval_protocol::JobState::Running));
     let text = running
-        .map(|j| format!("POLL  #7  01:12:18 poll pid {} running", j.pid))
+        .map(|j| format!("POLL  #7  01:12:18 poll {} running", j.display_id()))
         .unwrap_or_else(|| "POLL  idle".to_string());
     frame.render_widget(Paragraph::new(Line::from(Span::styled(text, theme::fg(theme::dim())))), area);
 }

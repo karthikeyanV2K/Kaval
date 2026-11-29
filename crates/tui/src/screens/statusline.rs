@@ -23,7 +23,7 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
 }
 
 fn normal_line(app: &crate::App) -> Line<'static> {
-    let ctx = (app.budget.token_frac() * 100.0).round() as u32;
+    let ctx = app.ctx_pct;
     let spans = vec![
         Span::styled(format!(" {} ", app.mode.label()), theme::fg(theme::accent())),
         Span::styled("│", theme::fg(theme::dim())),

@@ -119,6 +119,17 @@ fn build_body(req: &ChatRequest) -> Value {
 }
 
 fn wire_message(message: &Message) -> Value {
+    if message.role == Role::Tool {
+        let id = message.tool_call_id.clone().unwrap_or_default();
+        let part = json!({
+            "functionResponse": {
+                "id": id.clone(),
+                "name": id,
+                "response": { "content": message.content },
+            }
+        });
+        return json!({ "role": "user", "parts": [part] });
+    }
     let role = match message.role {
         Role::Assistant => "model",
         _ => "user",
@@ -185,6 +196,7 @@ fn parse_response(value: &Value) -> Result<ChatResponse> {
         } else {
             Some(tool_calls)
         },
+        tool_call_id: None,
     };
     let finish_reason = candidate
         .get("finishReason")
@@ -246,6 +258,16 @@ fn truncate(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_message_serializes_function_response_id() {
+        let message = Message::tool("result text", "call_42");
+        let value = wire_message(&message);
+        assert_eq!(value["role"], "user");
+        assert_eq!(value["parts"][0]["functionResponse"]["id"], "call_42");
+        assert_eq!(value["parts"][0]["functionResponse"]["name"], "call_42");
+        assert_eq!(value["parts"][0]["functionResponse"]["response"]["content"], "result text");
+    }
 
     #[test]
     fn parses_function_call_part() {

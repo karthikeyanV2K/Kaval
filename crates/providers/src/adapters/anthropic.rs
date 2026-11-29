@@ -123,6 +123,14 @@ fn build_body(req: &ChatRequest, max_tokens: u32, stream: bool) -> Value {
 }
 
 fn wire_message(message: &Message) -> Value {
+    if message.role == Role::Tool {
+        let block = json!({
+            "type": "tool_result",
+            "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
+            "content": message.content,
+        });
+        return json!({ "role": "user", "content": [block] });
+    }
     let role = match message.role {
         Role::Assistant => "assistant",
         _ => "user",
@@ -190,6 +198,7 @@ fn parse_message(value: &Value) -> Result<ChatResponse> {
         } else {
             Some(tool_calls)
         },
+        tool_call_id: None,
     };
     let finish_reason = value
         .get("stop_reason")
@@ -261,4 +270,19 @@ fn truncate(text: &str) -> String {
 #[allow(dead_code)]
 fn _role_marker(role: Role) -> &'static str {
     role_str(role)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_message_serializes_tool_use_id() {
+        let message = Message::tool("result text", "toolu_42");
+        let value = wire_message(&message);
+        assert_eq!(value["role"], "user");
+        assert_eq!(value["content"][0]["type"], "tool_result");
+        assert_eq!(value["content"][0]["tool_use_id"], "toolu_42");
+        assert_eq!(value["content"][0]["content"], "result text");
+    }
 }

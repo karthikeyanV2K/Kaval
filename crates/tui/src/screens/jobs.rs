@@ -14,13 +14,13 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
     frame.render_widget(block, area);
 
     let mut lines: Vec<Line> = vec![Line::from(Span::styled(
-        "pid   command                 state        age     owner      exit",
+        "id       command                 state        age     owner      exit",
         theme::fg(theme::dim()),
     ))];
     for j in &app.jobs {
         let exit = j.exit_code().map(|c| c.to_string()).unwrap_or_else(|| "-".to_string());
         lines.push(Line::from(vec![
-            Span::styled(format!("{:<5}", j.pid), theme::fg(theme::accent())),
+            Span::styled(format!("{:<8}", j.display_id()), theme::fg(theme::accent())),
             Span::raw(format!(" {:<22}", j.command)),
             Span::raw(format!(" {:<12}", j.state_label())),
             Span::raw(format!(" {:02}:{:02}   ", j.age_secs / 60, j.age_secs % 60)),

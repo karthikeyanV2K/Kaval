@@ -26,7 +26,7 @@ pub fn main_app() -> App {
         Todo { text: "Report result".to_string(), state: TodoState::Pending, note: None },
     ];
     app.jobs = vec![Job {
-        pid: 3846,
+        id: "job-3846".to_string(),
         command: "cargo test".to_string(),
         state: JobState::Running,
         age_secs: 21,
@@ -63,7 +63,7 @@ pub fn swarm_app() -> App {
         Todo { text: "review".to_string(), state: TodoState::Pending, note: None },
     ];
     app.jobs = vec![Job {
-        pid: 3846,
+        id: "job-3846".to_string(),
         command: "cargo test".to_string(),
         state: JobState::Running,
         age_secs: 12,

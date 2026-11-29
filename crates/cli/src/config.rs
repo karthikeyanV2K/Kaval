@@ -1,4 +1,4 @@
-//! Configuration loading from TOML and environment variables.
+﻿//! Configuration loading from TOML and environment variables.
 
 use std::path::PathBuf;
 
@@ -74,6 +74,7 @@ pub struct Config {
     pub sandbox_mode: Option<SandboxModeConfig>,
     pub max_agents: Option<usize>,
     pub token_budget: Option<u64>,
+    pub approval_timeout_secs: Option<u64>,
 }
 
 impl Config {
@@ -97,6 +98,7 @@ impl Config {
     }
 
     /// Save configuration to default location.
+    #[allow(dead_code)]
     pub fn save(&self) -> Result<()> {
         let config_dir = dirs::config_dir()
             .ok_or_anyhow("could not determine config directory")?

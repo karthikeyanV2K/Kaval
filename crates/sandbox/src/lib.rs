@@ -258,6 +258,16 @@ mod imp {
         let _ = unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, fd, 0u32) };
         Ok(())
     }
+
+    /// Probe the Landlock ABI version supported by the running kernel, or `0`
+    /// when Landlock is unavailable. Test-only: it lets the enforcement test
+    /// decide whether the real syscall path can be exercised or whether it must
+    /// fall back to the portable path guard.
+    #[cfg(test)]
+    pub(crate) fn landlock_abi() -> i64 {
+        // LANDLOCK_CREATE_RULESET_VERSION
+        unsafe { syscall(SYS_LANDLOCK_CREATE_RULESET, 0 as *const u8, 0 as usize, 1u32) }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -479,5 +489,92 @@ mod tests {
         assert!(sb.check(&std::env::temp_dir().join("elsewhere")).is_err());
         let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "true" });
         assert!(sb.wrap(&mut cmd).is_ok());
+    }
+
+    #[test]
+    fn workspace_write_guard_denies_outside_allows_inside() {
+        let ws = temp_dir("guard-ws");
+        let other = temp_dir("guard-other");
+        let inside = ws.join("src").join("lib.rs");
+        let outside = other.join("secret.txt");
+
+        // Exercise the same trait object a real caller holds.
+        let sb = create(SandboxMode::WorkspaceWrite, ws.clone());
+
+        assert!(
+            sb.check(&inside).is_ok(),
+            "a write inside the workspace must be allowed"
+        );
+
+        match sb.check(&outside) {
+            Err(SandboxError::OutsideWorkspace { path, workspace }) => {
+                assert_eq!(path, outside, "error must name the offending path");
+                assert_eq!(workspace, ws, "error must name the workspace root");
+            }
+            other => panic!("expected OutsideWorkspace, got {other:?}"),
+        }
+
+        // The portable guard is the source of truth and must agree.
+        assert!(check_path(SandboxMode::WorkspaceWrite, &ws, &inside).is_ok());
+        assert!(matches!(
+            check_path(SandboxMode::WorkspaceWrite, &ws, &outside),
+            Err(SandboxError::OutsideWorkspace { .. })
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_write_landlock_blocks_outside_allows_inside() {
+        let ws = temp_dir("landlock-ws");
+        let other = temp_dir("landlock-other");
+        let inside = ws.join("inside.txt");
+        let outside = other.join("outside.txt");
+
+        let sb = LinuxSandbox::new(SandboxMode::WorkspaceWrite, ws.clone());
+
+        // Run `printf hi > <path>` in a child confined by the sandbox.
+        fn try_write(sb: &LinuxSandbox, path: &Path) {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(format!("printf hi > \"{}\"", path.display()));
+            sb.wrap(&mut cmd).expect("wrap must succeed");
+            let _ = cmd.status();
+        }
+
+        if super::imp::landlock_abi() >= 1 {
+            // Real Landlock enforcement: the inside write lands on disk and the
+            // outside write is blocked by the kernel.
+            try_write(&sb, &inside);
+            assert!(
+                inside.exists(),
+                "a write inside the workspace must succeed under Landlock"
+            );
+
+            try_write(&sb, &outside);
+            assert!(
+                !outside.exists(),
+                "a write outside the workspace must be blocked by Landlock"
+            );
+        } else {
+            // Landlock unavailable here (older kernel / CI): the portable guard
+            // must still deny the outside path and allow the inside one.
+            assert!(
+                check_path(SandboxMode::WorkspaceWrite, &ws, &inside).is_ok(),
+                "inside path must be allowed by the portable guard"
+            );
+            assert!(
+                matches!(
+                    check_path(SandboxMode::WorkspaceWrite, &ws, &outside),
+                    Err(SandboxError::OutsideWorkspace { .. })
+                ),
+                "outside path must be denied by the portable guard"
+            );
+        }
+
+        // Whatever the backend, `check` agrees with the policy.
+        assert!(sb.check(&inside).is_ok());
+        assert!(matches!(
+            sb.check(&outside),
+            Err(SandboxError::OutsideWorkspace { .. })
+        ));
     }
 }

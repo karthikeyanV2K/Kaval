@@ -97,11 +97,10 @@ impl Vault {
 
     /// Store `secret` for `provider`, overwriting any existing value.
     pub fn set(&self, provider: &str, secret: &str) -> Result<()> {
-        if !self.force_file && self.keyring_set(provider, secret).is_ok() {
-            self.index_add(provider);
-            return Ok(());
+        if !self.force_file {
+            let _ = self.keyring_set(provider, secret); // best-effort, may not persist
         }
-        self.file_set(provider, secret)?;
+        self.file_set(provider, secret)?; // authoritative, encrypted, cross-process
         self.index_add(provider);
         Ok(())
     }
@@ -327,8 +326,11 @@ fn restrict_permissions(_path: &std::path::Path) {}
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    /// Serializes tests that mutate process-global environment variables.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// Fresh, isolated config directory per test.
     fn temp_dir() -> PathBuf {
@@ -381,6 +383,7 @@ mod tests {
         // Uses the real OS keyring through the default open(); if the store is
         // unavailable the file fallback handles it, and if that also errors we
         // skip rather than fail.
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir();
         std::env::set_var("KAVAL_VAULT_DIR", &dir);
         let vault = match Vault::open() {
@@ -408,6 +411,30 @@ mod tests {
         }
         let _ = vault.delete(provider);
         std::env::remove_var("KAVAL_VAULT_DIR");
+    }
+
+    #[test]
+    fn cross_process_set_then_get_via_file() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir();
+        std::env::set_var("KAVAL_VAULT_DIR", &dir);
+        std::env::set_var("KAVAL_VAULT_NO_KEYRING", "1");
+
+        // First "process": write the secret.
+        let first = Vault::open().expect("open first vault");
+        first.set("groq", "gsk-test").expect("set");
+
+        // Second "process": a brand-new Vault over the same directory must read
+        // the value back from the encrypted file (no shared keyring).
+        let second = Vault::open().expect("open second vault");
+        assert_eq!(
+            second.get("groq").expect("get").as_deref(),
+            Some("gsk-test")
+        );
+
+        std::env::remove_var("KAVAL_VAULT_NO_KEYRING");
+        std::env::remove_var("KAVAL_VAULT_DIR");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

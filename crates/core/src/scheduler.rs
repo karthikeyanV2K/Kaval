@@ -370,6 +370,40 @@ mod tests {
         }
     }
 
+    /// A write tool that blocks on a shared barrier, proving distinct-key
+    /// writes run concurrently instead of being serialized.
+    struct BarrierWrite {
+        active: Arc<AtomicUsize>,
+        max: Arc<AtomicUsize>,
+        barrier: Arc<tokio::sync::Barrier>,
+    }
+    impl Tool for BarrierWrite {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "w".into(),
+                description: "w".into(),
+                schema: serde_json::json!({}),
+                read_only: false,
+                concurrency_safe: false,
+                idempotent: false,
+            }
+        }
+        fn keys(&self, args: &Value) -> Vec<ResKey> {
+            vec![ResKey::Write(args["p"].as_str().unwrap().into())]
+        }
+        fn run<'a>(&'a self, _args: Value, _cx: &'a ToolCx, _c: CancellationToken) -> BoxFuture<'a, ToolOut> {
+            Box::pin(async move {
+                let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max.fetch_max(cur, Ordering::SeqCst);
+                timeout(Duration::from_secs(2), self.barrier.wait())
+                    .await
+                    .expect("distinct-key writes must overlap: barrier timed out (writes serialized)");
+                self.active.fetch_sub(1, Ordering::SeqCst);
+                ToolOut::ok("done")
+            })
+        }
+    }
+
     /// A read-only tool that sleeps for a fixed duration before returning.
     struct Delayed {
         name: &'static str,
@@ -492,13 +526,19 @@ mod tests {
     }
 
     /// Writes to different keys must not block each other.
+    ///
+    /// Deterministic (no timing dependence): the tool waits on a 2-party
+    /// barrier, so both calls can only proceed if the scheduler runs
+    /// distinct-key writes concurrently. A serialization bug makes the barrier
+    /// wait time out and fail fast instead of hanging.
     #[tokio::test]
     async fn writes_on_distinct_keys_overlap() {
         let active = Arc::new(AtomicUsize::new(0));
         let max = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let mut reg = Registry::new();
-        reg.register(Arc::new(CountingWrite { active, max: max.clone() }));
-        let calls: Vec<Call> = (0..4)
+        reg.register(Arc::new(BarrierWrite { active, max: max.clone(), barrier }));
+        let calls: Vec<Call> = (0..2)
             .map(|i| Call { id: i.to_string(), name: "w".into(), args: serde_json::json!({ "p": format!("f{i}") }) })
             .collect();
         run_turn(calls, &reg, &LockTable::new(), CancellationToken::new()).await.unwrap();

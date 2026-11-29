@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kaval_jobs::{CompletionEvent, JobManager};
-use kaval_protocol::{Event, JobState, Op, StopReason};
+use kaval_vault::Vault;
+use kaval_protocol::{Event, JobState, Op, ProviderInfo, StopReason};
 use tokio::sync::{broadcast, mpsc};
 use tracing::info;
 
@@ -69,6 +70,10 @@ pub fn spawn(
                         op = ops_rx.recv() => match op {
                             None => break 'outer,
                             Some(Op::SendUserMessage { text }) => text,
+                            Some(Op::SetApiKey { provider, api_key }) => {
+                                store_api_key(&ev_tx, &provider, &api_key);
+                                continue;
+                            }
                             _ => continue,
                         },
                         got = job_rx.recv() => { if let Ok(e) = got { pending_jobs.push_back(e); } continue }
@@ -83,6 +88,10 @@ pub fn spawn(
                         Some(Op::Cancel) => { agent.cancel_turn(); continue }
                         Some(Op::Approve { id, allow }) => {
                             let _ = approvals.resolve(&id, allow).await;
+                            continue;
+                        }
+                        Some(Op::SetApiKey { provider, api_key }) => {
+                            store_api_key(&ev_tx, &provider, &api_key);
                             continue;
                         }
                     },
@@ -114,6 +123,9 @@ pub fn spawn(
                         Some(Op::Approve { id, allow }) => {
                             let _ = approvals.resolve(&id, allow).await;
                         }
+                        Some(Op::SetApiKey { provider, api_key }) => {
+                            store_api_key(&ev_tx, &provider, &api_key);
+                        }
                     },
                     got = job_rx.recv() => { if let Ok(e) = got { pending_jobs.push_back(e); } }
                 }
@@ -128,6 +140,63 @@ pub fn spawn(
     (engine, handle)
 }
 
+/// The known provider catalogue with per-provider key status.
+///
+/// `has_key` reflects whether the vault currently holds a secret for each
+/// provider id, so the TUI's connect overlay can mark entries as configured.
+pub(crate) fn provider_catalogue(vault: &Vault) -> Vec<ProviderInfo> {
+    const CATALOGUE: &[(&str, &str)] = &[
+        ("groq", "Groq"),
+        ("openai", "OpenAI"),
+        ("anthropic", "Anthropic"),
+        ("gemini", "Gemini"),
+        ("openai_compatible", "OpenAI-compatible"),
+        ("ollama", "Ollama (local)"),
+        ("custom", "Custom"),
+    ];
+    CATALOGUE
+        .iter()
+        .map(|&(id, label)| {
+            let has_key = matches!(vault.get(id), Ok(Some(_)));
+            ProviderInfo {
+                id: id.to_string(),
+                label: label.to_string(),
+                has_key,
+            }
+        })
+        .collect()
+}
+
+/// Store `api_key` for `provider` in the vault, then refresh the provider list
+/// and post a transcript note. The key itself is never logged or echoed.
+///
+/// On success a fresh [`Event::Providers`] snapshot and a
+/// [`Event::TextDelta`] confirmation are emitted; on failure an error note is
+/// emitted instead.
+pub(crate) fn store_api_key(ev_tx: &broadcast::Sender<Event>, provider: &str, api_key: &str) {
+    match Vault::open() {
+        Ok(vault) => match vault.set(provider, api_key) {
+            Ok(()) => {
+                let _ = ev_tx.send(Event::Providers {
+                    providers: provider_catalogue(&vault),
+                });
+                let _ = ev_tx.send(Event::TextDelta {
+                    text: format!("\nstored key for {provider}\n"),
+                });
+            }
+            Err(e) => {
+                let _ = ev_tx.send(Event::TextDelta {
+                    text: format!("\nfailed to store key for {provider}: {e}\n"),
+                });
+            }
+        },
+        Err(e) => {
+            let _ = ev_tx.send(Event::TextDelta {
+                text: format!("\nfailed to open vault: {e}\n"),
+            });
+        }
+    }
+}
 fn announce_job(tx: &broadcast::Sender<Event>, ev: &CompletionEvent) {
     let state = match &ev.state {
         JobState::Completed { exit_code } => JobState::Completed { exit_code: *exit_code },

@@ -17,6 +17,7 @@ members = [
     "crates/session",
     "crates/context",
     "crates/cli",
+    "crates/vault",
 ]
 
 [workspace.package]
@@ -37,3 +38,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 ratatui = "0.29"
 crossterm = "0.28"
 unicode-width = "0.2"
+keyring = "3"
+aes-gcm = "0.10"
+argon2 = "0.5"
+rand = "0.8"

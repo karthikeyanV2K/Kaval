@@ -407,3 +407,89 @@ fn agent_tagged_text_delta_updates_only_that_pane() {
     assert_eq!(app.panes[0].stream, Vec::<String>::new(), "lead pane must be untouched");
     assert_ne!(app.panes[1].stream, before1);
 }
+
+#[test]
+fn palette_connect_command_opens_connect_overlay() {
+    let mut app = App::new();
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    assert_eq!(app.overlay, Overlay::Palette);
+    for c in "/connect".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::Connect);
+    assert!(matches!(
+        app.connect,
+        kaval_tui::state::ConnectState::SelectProvider
+    ));
+}
+
+#[test]
+fn connect_select_provider_enter_enters_key_stage() {
+    let mut app = App::new();
+    app.overlay = Overlay::Connect;
+    app.connect = kaval_tui::state::ConnectState::SelectProvider;
+    app.connect_cursor = 0;
+    // Down moves the cursor to the second catalogue entry (openai).
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.connect_cursor, 1);
+    app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.connect_cursor, 0);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    match &app.connect {
+        kaval_tui::state::ConnectState::EnterKey { provider, key } => {
+            assert_eq!(provider, "groq");
+            assert!(key.is_empty());
+        }
+        other => panic!("expected EnterKey, got {other:?}"),
+    }
+    assert_eq!(app.overlay, Overlay::Connect);
+}
+
+#[test]
+fn connect_enter_key_emits_set_api_key_and_closes() {
+    let mut app = App::new();
+    app.overlay = Overlay::Connect;
+    app.connect = kaval_tui::state::ConnectState::EnterKey {
+        provider: "groq".into(),
+        key: String::new(),
+    };
+    for c in "secret".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    // Backspace pops the last char.
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('t'), KeyModifiers::NONE));
+    let outcome = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    match outcome {
+        OpOutcome::Send(Op::SetApiKey { provider, api_key }) => {
+            assert_eq!(provider, "groq");
+            assert_eq!(api_key, "secret");
+        }
+        other => panic!("expected SetApiKey, got {other:?}"),
+    }
+    assert_eq!(app.overlay, Overlay::None);
+}
+
+#[test]
+fn providers_event_populates_providers() {
+    let mut app = App::new();
+    app.handle_event(Event::Providers {
+        providers: vec![
+            kaval_protocol::ProviderInfo {
+                id: "groq".into(),
+                label: "Groq".into(),
+                has_key: true,
+            },
+            kaval_protocol::ProviderInfo {
+                id: "openai".into(),
+                label: "OpenAI".into(),
+                has_key: false,
+            },
+        ],
+    });
+    assert_eq!(app.providers.len(), 2);
+    assert!(app.providers[0].has_key);
+    assert_eq!(app.providers[1].id, "openai");
+    assert!(!app.providers[1].has_key);
+}

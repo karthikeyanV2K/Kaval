@@ -19,6 +19,8 @@ pub enum Action {
     OpenPalette,
     /// Open the model picker (Ctrl+M).
     OpenModelPicker,
+    /// Open the provider-connection (API key) overlay (`/connect`).
+    OpenConnect,
     /// Focus next pane (Tab).
     FocusNext,
     /// Focus previous pane (Shift+Tab) when not changing mode.

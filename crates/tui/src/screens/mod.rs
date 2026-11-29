@@ -1,6 +1,7 @@
 //! Screen renderers, one submodule per screen from the README spec.
 
 pub mod approval;
+pub mod connect;
 pub mod context;
 pub mod diff;
 pub mod jobs;

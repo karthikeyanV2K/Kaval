@@ -14,6 +14,10 @@ pub enum ProviderConfig {
     OpenAiChat,
     Anthropic,
     Gemini,
+    /// Groq's OpenAI-compatible endpoint.
+    Groq,
+    /// A generic OpenAI-compatible endpoint (defaults to Groq's base URL).
+    OpenAiCompatible,
     Mock,
 }
 
@@ -24,8 +28,34 @@ impl ProviderConfig {
             "openai_chat" | "openai" => Ok(Self::OpenAiChat),
             "anthropic" => Ok(Self::Anthropic),
             "gemini" => Ok(Self::Gemini),
+            "groq" => Ok(Self::Groq),
+            "openai_compatible" | "openai-compatible" => Ok(Self::OpenAiCompatible),
             "mock" => Ok(Self::Mock),
             _ => Err(anyhow::anyhow!("unknown provider: {}", s)),
+        }
+    }
+
+    /// Stable provider identifier used for vault and environment lookups.
+    pub fn id(&self) -> &'static str {
+        match self {
+            ProviderConfig::OpenAiChat => "openai",
+            ProviderConfig::Anthropic => "anthropic",
+            ProviderConfig::Gemini => "gemini",
+            ProviderConfig::Groq => "groq",
+            ProviderConfig::OpenAiCompatible => "openai_compatible",
+            ProviderConfig::Mock => "mock",
+        }
+    }
+
+    /// Default environment variable holding the provider's API key, if any.
+    pub fn api_key_env(&self) -> Option<&'static str> {
+        match self {
+            ProviderConfig::OpenAiChat => Some("OPENAI_API_KEY"),
+            ProviderConfig::Anthropic => Some("ANTHROPIC_API_KEY"),
+            ProviderConfig::Gemini => Some("GEMINI_API_KEY"),
+            ProviderConfig::Groq => Some("GROQ_API_KEY"),
+            ProviderConfig::OpenAiCompatible => Some("OPENAI_API_KEY"),
+            ProviderConfig::Mock => None,
         }
     }
 }
@@ -65,12 +95,19 @@ impl std::str::FromStr for SandboxModeConfig {
 }
 
 /// Application configuration.
+///
+/// Secrets are never read from or written to this file: the API key lives in
+/// the OS keyring / encrypted vault (see `kaval_vault`) or the environment.
+/// [`Config::api_key_env`] only names the environment variable to consult.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
     pub provider: Option<ProviderConfig>,
     pub model: Option<String>,
     pub api_key: Option<String>,
+    /// Override the provider base URL (e.g. a Groq or compatible endpoint).
     pub base_url: Option<String>,
+    /// Override the environment variable consulted for the provider API key.
+    pub api_key_env: Option<String>,
     pub sandbox_mode: Option<SandboxModeConfig>,
     pub max_agents: Option<usize>,
     pub token_budget: Option<u64>,
@@ -133,5 +170,27 @@ mod tests {
         assert_eq!(c.sandbox_mode, Some(SandboxModeConfig::WorkspaceWrite));
         let c: Config = toml::from_str("provider = \"open_ai_chat\"").unwrap();
         assert_eq!(c.provider, Some(ProviderConfig::OpenAiChat));
+    }
+
+    #[test]
+    fn toml_accepts_groq_and_base_url_and_api_key_env() {
+        let c: Config = toml::from_str(
+            "provider = \"groq\"\nbase_url = \"https://api.groq.com/openai/v1\"\napi_key_env = \"GROQ_API_KEY\"",
+        )
+        .unwrap();
+        assert_eq!(c.provider, Some(ProviderConfig::Groq));
+        assert_eq!(c.base_url.as_deref(), Some("https://api.groq.com/openai/v1"));
+        assert_eq!(c.api_key_env.as_deref(), Some("GROQ_API_KEY"));
+    }
+
+    #[test]
+    fn groq_maps_to_the_groq_key_and_openai_chat_id() {
+        assert_eq!(ProviderConfig::from_str("groq").unwrap(), ProviderConfig::Groq);
+        assert_eq!(ProviderConfig::Groq.id(), "groq");
+        assert_eq!(ProviderConfig::Groq.api_key_env(), Some("GROQ_API_KEY"));
+        assert_eq!(
+            ProviderConfig::from_str("openai_compatible").unwrap(),
+            ProviderConfig::OpenAiCompatible
+        );
     }
 }

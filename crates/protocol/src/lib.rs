@@ -16,6 +16,8 @@ pub enum Op {
     Cancel,
     /// Approve or deny a pending request.
     Approve { id: String, allow: bool },
+    /// Set an API key for a provider.
+    SetApiKey { provider: String, api_key: String },
 }
 
 /// Events the engine streams back to frontends.
@@ -64,6 +66,8 @@ pub enum Event {
         #[serde(rename = "payload")]
         event: Box<Event>,
     },
+    /// Available providers and whether each has a key configured.
+    Providers { providers: Vec<ProviderInfo> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +97,14 @@ pub struct ToolSpec {
     pub read_only: bool,
     pub concurrency_safe: bool,
     pub idempotent: bool,
+}
+
+/// Static description of a provider and its key status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderInfo {
+    pub id: String,
+    pub label: String,
+    pub has_key: bool,
 }
 
 /// A resource a tool touches; the scheduler locks on these.

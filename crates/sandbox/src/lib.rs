@@ -216,7 +216,14 @@ mod imp {
             return Ok(());
         }
         // Probe ABI; if Landlock is unavailable, fail open (best effort).
-        let abi = unsafe { syscall(SYS_LANDLOCK_CREATE_RULESET, 0 as *const u8, 0 as usize, 1u32) };
+        let abi = unsafe {
+            syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                0 as *const u8,
+                0 as usize,
+                1u32,
+            )
+        };
         if abi < 1 {
             return Ok(());
         }
@@ -266,7 +273,14 @@ mod imp {
     #[cfg(test)]
     pub(crate) fn landlock_abi() -> i64 {
         // LANDLOCK_CREATE_RULESET_VERSION
-        unsafe { syscall(SYS_LANDLOCK_CREATE_RULESET, 0 as *const u8, 0 as usize, 1u32) }
+        unsafe {
+            syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                0 as *const u8,
+                0 as usize,
+                1u32,
+            )
+        }
     }
 }
 
@@ -345,10 +359,7 @@ mod imp {
                     }
                     let mut argv: Vec<*const i8> = av.iter().map(|c| c.as_ptr()).collect();
                     argv.push(std::ptr::null());
-                    execvp(
-                        b"sandbox-exec\0".as_ptr() as *const i8,
-                        argv.as_ptr(),
-                    );
+                    execvp(b"sandbox-exec\0".as_ptr() as *const i8, argv.as_ptr());
                     Err(std::io::Error::last_os_error())
                 });
             }
@@ -435,71 +446,146 @@ mod imp {
 pub use imp::NoopSandbox;
 
 #[cfg(test)]
+mod test_support {
+    use std::path::{Path, PathBuf};
+
+    /// A per-run mock HOME + workspace rooted in a unique temp directory.
+    ///
+    /// Build one with [`SandboxEnv::create`] at the start of a test or task.
+    /// Its [`Drop`] implementation removes the temp root when the value goes
+    /// out of scope, so nothing is left on disk afterwards — even on panic.
+    pub struct SandboxEnv {
+        root: PathBuf,
+        home: PathBuf,
+        workspace: PathBuf,
+    }
+
+    impl SandboxEnv {
+        /// Build a fresh environment under a unique temp root.
+        ///
+        /// The root holds a mock HOME and a workspace, each with a
+        /// `.gemini/settings.json` canary: the HOME canary sits *outside* the
+        /// workspace while the workspace canary sits *inside* it.
+        pub fn create() -> std::io::Result<Self> {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let root = std::env::temp_dir().join(format!(
+                "kaval-sandbox-{}-{}",
+                std::process::id(),
+                nanos
+            ));
+            let home = root.join("home");
+            let workspace = root.join("workspace");
+            let home_gemini = home.join(".gemini");
+            let workspace_gemini = workspace.join(".gemini");
+            std::fs::create_dir_all(&home_gemini)?;
+            std::fs::create_dir_all(&workspace_gemini)?;
+            std::fs::write(home_gemini.join("settings.json"), b"{}\n")?;
+            std::fs::write(workspace_gemini.join("settings.json"), b"{}\n")?;
+            Ok(Self {
+                root,
+                home,
+                workspace,
+            })
+        }
+
+        /// The mock HOME root, which lies outside the workspace.
+        pub fn home(&self) -> &Path {
+            &self.home
+        }
+
+        /// The workspace root that writes are confined to.
+        pub fn workspace(&self) -> &Path {
+            &self.workspace
+        }
+
+        /// The canary settings file under the mock HOME (outside the workspace).
+        pub fn outside_file(&self) -> PathBuf {
+            self.home.join(".gemini").join("settings.json")
+        }
+
+        /// The canary settings file inside the workspace.
+        pub fn inside_file(&self) -> PathBuf {
+            self.workspace.join(".gemini").join("settings.json")
+        }
+
+        /// The unique temp root backing this environment.
+        pub fn root(&self) -> &Path {
+            &self.root
+        }
+    }
+
+    impl Drop for SandboxEnv {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::SandboxEnv;
     use super::*;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let mut p = std::env::temp_dir();
-        let n = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        p.push(format!("kaval-sandbox-{tag}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        p
+    #[test]
+    fn workspace_write_allows_inside_canary() {
+        let env = SandboxEnv::create().expect("create sandbox env");
+        let sb = create(SandboxMode::WorkspaceWrite, env.workspace().to_path_buf());
+
+        // A write to the inside canary is permitted and lands on disk.
+        assert!(sb.check(&env.inside_file()).is_ok());
+        std::fs::write(env.inside_file(), b"inside").expect("write inside canary");
+        assert_eq!(std::fs::read(env.inside_file()).unwrap(), b"inside");
     }
 
     #[test]
-    fn workspace_write_allows_inside() {
-        let ws = temp_dir("inside");
-        let inside = ws.join("src").join("main.rs");
-        assert!(check_path(SandboxMode::WorkspaceWrite, &ws, &inside).is_ok());
-    }
+    fn workspace_write_denies_outside_canary() {
+        let env = SandboxEnv::create().expect("create sandbox env");
+        let sb = create(SandboxMode::WorkspaceWrite, env.workspace().to_path_buf());
 
-    #[test]
-    fn workspace_write_denies_outside() {
-        let ws = temp_dir("outside-ws");
-        let other = temp_dir("outside-other");
-        let outside = other.join("secret.txt");
-        let err = check_path(SandboxMode::WorkspaceWrite, &ws, &outside).unwrap_err();
+        let err = sb.check(&env.outside_file()).unwrap_err();
         assert!(matches!(err, SandboxError::OutsideWorkspace { .. }));
     }
 
     #[test]
-    fn read_only_denies_write() {
-        let ws = temp_dir("readonly");
-        let inside = ws.join("file.txt");
-        let err = check_path(SandboxMode::ReadOnly, &ws, &inside).unwrap_err();
+    fn read_only_denies_writes() {
+        let env = SandboxEnv::create().expect("create sandbox env");
+        let sb = create(SandboxMode::ReadOnly, env.workspace().to_path_buf());
+
+        let err = sb.check(&env.inside_file()).unwrap_err();
         assert!(matches!(err, SandboxError::ReadOnlyDenied { .. }));
     }
 
     #[test]
     fn full_access_allows_everything() {
-        let ws = temp_dir("full");
-        let anywhere = Path::new("/definitely/not/in/workspace");
-        assert!(check_path(SandboxMode::FullAccess, &ws, anywhere).is_ok());
+        let env = SandboxEnv::create().expect("create sandbox env");
+        let sb = create(SandboxMode::FullAccess, env.workspace().to_path_buf());
+
+        assert!(sb.check(&env.inside_file()).is_ok());
+        assert!(sb.check(&env.outside_file()).is_ok());
     }
 
     #[test]
     fn sandbox_wrap_and_check_are_consistent() {
-        let ws = temp_dir("trait");
-        let sb = create(SandboxMode::WorkspaceWrite, ws.clone());
-        assert!(sb.check(&ws.join("a.txt")).is_ok());
-        assert!(sb.check(&std::env::temp_dir().join("elsewhere")).is_err());
+        let env = SandboxEnv::create().expect("create sandbox env");
+        let sb = create(SandboxMode::WorkspaceWrite, env.workspace().to_path_buf());
+
+        assert!(sb.check(&env.workspace().join("a.txt")).is_ok());
+        assert!(sb.check(&env.outside_file()).is_err());
         let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "true" });
         assert!(sb.wrap(&mut cmd).is_ok());
     }
 
     #[test]
     fn workspace_write_guard_denies_outside_allows_inside() {
-        let ws = temp_dir("guard-ws");
-        let other = temp_dir("guard-other");
-        let inside = ws.join("src").join("lib.rs");
-        let outside = other.join("secret.txt");
+        let env = SandboxEnv::create().expect("create sandbox env");
+        let inside = env.inside_file();
+        let outside = env.outside_file();
 
         // Exercise the same trait object a real caller holds.
-        let sb = create(SandboxMode::WorkspaceWrite, ws.clone());
+        let sb = create(SandboxMode::WorkspaceWrite, env.workspace().to_path_buf());
 
         assert!(
             sb.check(&inside).is_ok(),
@@ -509,33 +595,60 @@ mod tests {
         match sb.check(&outside) {
             Err(SandboxError::OutsideWorkspace { path, workspace }) => {
                 assert_eq!(path, outside, "error must name the offending path");
-                assert_eq!(workspace, ws, "error must name the workspace root");
+                assert_eq!(
+                    workspace,
+                    env.workspace(),
+                    "error must name the workspace root"
+                );
             }
             other => panic!("expected OutsideWorkspace, got {other:?}"),
         }
 
         // The portable guard is the source of truth and must agree.
-        assert!(check_path(SandboxMode::WorkspaceWrite, &ws, &inside).is_ok());
+        assert!(check_path(SandboxMode::WorkspaceWrite, env.workspace(), &inside).is_ok());
         assert!(matches!(
-            check_path(SandboxMode::WorkspaceWrite, &ws, &outside),
+            check_path(SandboxMode::WorkspaceWrite, env.workspace(), &outside),
             Err(SandboxError::OutsideWorkspace { .. })
         ));
+    }
+
+    #[test]
+    fn sandbox_env_cleans_up_on_drop() {
+        let root = {
+            let env = SandboxEnv::create().expect("create sandbox env");
+            let root = env.root().to_path_buf();
+            assert!(root.exists(), "temp root must exist while the env is alive");
+            assert!(env.home().is_dir(), "mock home must exist");
+            assert!(env.workspace().is_dir(), "workspace must exist");
+            assert!(
+                env.home().starts_with(&root),
+                "the mock home must live under the temp root"
+            );
+            assert!(env.inside_file().exists(), "inside canary must exist");
+            assert!(env.outside_file().exists(), "outside canary must exist");
+            root
+            // `env` is dropped here, removing the temp root.
+        };
+        assert!(
+            !root.exists(),
+            "temp root must be removed after the env is dropped"
+        );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn workspace_write_landlock_blocks_outside_allows_inside() {
-        let ws = temp_dir("landlock-ws");
-        let other = temp_dir("landlock-other");
-        let inside = ws.join("inside.txt");
-        let outside = other.join("outside.txt");
+        let env = SandboxEnv::create().expect("create sandbox env");
+        let inside = env.inside_file();
+        let outside = env.outside_file();
 
-        let sb = LinuxSandbox::new(SandboxMode::WorkspaceWrite, ws.clone());
+        let sb = LinuxSandbox::new(SandboxMode::WorkspaceWrite, env.workspace().to_path_buf());
 
         // Run `printf hi > <path>` in a child confined by the sandbox.
         fn try_write(sb: &LinuxSandbox, path: &Path) {
             let mut cmd = Command::new("sh");
-            cmd.arg("-c").arg(format!("printf hi > \"{}\"", path.display()));
+            cmd.arg("-c")
+                .arg(format!("printf hi > \"{}\"", path.display()));
             sb.wrap(&mut cmd).expect("wrap must succeed");
             let _ = cmd.status();
         }
@@ -558,12 +671,12 @@ mod tests {
             // Landlock unavailable here (older kernel / CI): the portable guard
             // must still deny the outside path and allow the inside one.
             assert!(
-                check_path(SandboxMode::WorkspaceWrite, &ws, &inside).is_ok(),
+                check_path(SandboxMode::WorkspaceWrite, env.workspace(), &inside).is_ok(),
                 "inside path must be allowed by the portable guard"
             );
             assert!(
                 matches!(
-                    check_path(SandboxMode::WorkspaceWrite, &ws, &outside),
+                    check_path(SandboxMode::WorkspaceWrite, env.workspace(), &outside),
                     Err(SandboxError::OutsideWorkspace { .. })
                 ),
                 "outside path must be denied by the portable guard"

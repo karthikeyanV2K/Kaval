@@ -400,3 +400,21 @@ pub type Spec = ToolSpec;
 
 /// The reason a turn ended, re-exported for convenience.
 pub type Stop = StopReason;
+
+/// Stage of the provider-connection (API key) flow.
+///
+/// `SelectProvider` shows the catalogue with a cursor; `EnterKey` collects
+/// the secret for the chosen provider. The key is held in memory only and is
+/// forwarded to the engine via [kaval_protocol::Op::SetApiKey] on submit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectState {
+    /// Choosing a provider from the catalogue.
+    SelectProvider,
+    /// Typing an API key for `provider` into `key`.
+    EnterKey {
+        /// Provider id the key belongs to.
+        provider: String,
+        /// Key buffer typed so far.
+        key: String,
+    },
+}

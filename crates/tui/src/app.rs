@@ -8,8 +8,8 @@ use crate::keymap::{self, Action};
 use crate::layout;
 use crate::screens;
 use crate::state::{
-    AgentState, ApprovalRequest, Budget, ContextItem, DockState, Job, Mode, ModelEntry, OpOutcome,
-    Pane, RosterEntry, SessionNode, Todo, TodoState, TranscriptLine,
+    AgentState, ApprovalRequest, Budget, ConnectState, ContextItem, DockState, Job, Mode,
+    ModelEntry, OpOutcome, Pane, RosterEntry, SessionNode, Todo, TodoState, TranscriptLine,
 };
 
 /// Which overlay (modal / full-screen panel) is currently shown.
@@ -31,6 +31,8 @@ pub enum Overlay {
     SessionTree,
     /// Command palette.
     Palette,
+    /// Provider connection (API key) flow.
+    Connect,
 }
 
 /// Which pane/region currently has focus.
@@ -103,6 +105,12 @@ pub struct App {
     pub polling_paused: bool,
     /// Palette filter text.
     pub palette_query: String,
+    /// Known providers and whether each already has a key configured.
+    pub providers: Vec<kaval_protocol::ProviderInfo>,
+    /// Current stage of the provider-connection flow.
+    pub connect: ConnectState,
+    /// Cursor index into the provider catalogue (SelectProvider stage).
+    pub connect_cursor: usize,
 }
 
 impl Default for App {
@@ -151,6 +159,9 @@ impl App {
             error: None,
             polling_paused: false,
             palette_query: String::new(),
+            providers: Vec::new(),
+            connect: ConnectState::SelectProvider,
+            connect_cursor: 0,
         }
     }
 
@@ -222,6 +233,9 @@ impl App {
                     // the global handler so the event is not silently dropped.
                     self.handle_event(*event);
                 }
+            }
+            Event::Providers { providers } => {
+                self.providers = providers;
             }
         }
     }
@@ -316,6 +330,9 @@ impl App {
             }
             Event::JobUpdated { .. } => {}
             Event::Agent { .. } => unreachable!("nested agent handled above"),
+            Event::Providers { providers } => {
+                self.providers = providers;
+            }
         }
         true
     }
@@ -395,6 +412,12 @@ impl App {
                 self.overlay = Overlay::ModelPicker;
                 OpOutcome::None
             }
+            Action::OpenConnect => {
+                self.overlay = Overlay::Connect;
+                self.connect = ConnectState::SelectProvider;
+                self.connect_cursor = 0;
+                OpOutcome::None
+            }
             Action::FocusNext => {
                 self.focus = self.next_focus();
                 OpOutcome::None
@@ -470,6 +493,12 @@ impl App {
             }
             Action::Submit => {
                 let text = std::mem::take(&mut self.prompt);
+                if self.overlay == Overlay::Palette && text.trim() == "/connect" {
+                    self.overlay = Overlay::Connect;
+                    self.connect = ConnectState::SelectProvider;
+                    self.connect_cursor = 0;
+                    return OpOutcome::None;
+                }
                 if !text.trim().is_empty() {
                     self.transcript.push(TranscriptLine::User(text.clone()));
                     OpOutcome::Send(Op::SendUserMessage { text })
@@ -493,9 +522,82 @@ impl App {
                 _ => {}
             }
         }
+        if self.overlay == Overlay::Connect {
+            return self.handle_connect_key(key);
+        }
         let overlay_open = self.overlay != Overlay::None;
         let action = keymap::map(key, overlay_open);
         self.handle_action(action)
+    }
+
+    /// Handles raw keys while the provider-connection overlay is open.
+    ///
+    /// In `SelectProvider`, Up/Down move the cursor and Enter descends into
+    /// `EnterKey`. In `EnterKey`, printable chars append to the key buffer,
+    /// Backspace pops, Enter emits [`Op::SetApiKey`] and closes the overlay,
+    /// and Esc returns to `SelectProvider`. Esc in `SelectProvider` closes.
+    fn handle_connect_key(&mut self, key: crossterm::event::KeyEvent) -> OpOutcome {
+        use crossterm::event::KeyCode;
+        let in_key = matches!(self.connect, ConnectState::EnterKey { .. });
+        if key.code == KeyCode::Esc {
+            if in_key {
+                self.connect = ConnectState::SelectProvider;
+            } else {
+                self.overlay = Overlay::None;
+            }
+            return OpOutcome::None;
+        }
+        if !in_key {
+            return match key.code {
+                KeyCode::Up => {
+                    self.connect_cursor = self.connect_cursor.saturating_sub(1);
+                    OpOutcome::None
+                }
+                KeyCode::Down => {
+                    let n = screens::connect::catalogue().len();
+                    if n > 0 {
+                        self.connect_cursor = (self.connect_cursor + 1) % n;
+                    }
+                    OpOutcome::None
+                }
+                KeyCode::Enter => {
+                    let id = screens::connect::catalogue()
+                        .get(self.connect_cursor)
+                        .map(|p| p.id)
+                        .unwrap_or("")
+                        .to_string();
+                    self.connect = ConnectState::EnterKey { provider: id, key: String::new() };
+                    OpOutcome::None
+                }
+                _ => OpOutcome::None,
+            };
+        }
+        match key.code {
+            KeyCode::Char(c) => {
+                if let ConnectState::EnterKey { key, .. } = &mut self.connect {
+                    key.push(c);
+                }
+                OpOutcome::None
+            }
+            KeyCode::Backspace => {
+                if let ConnectState::EnterKey { key, .. } = &mut self.connect {
+                    key.pop();
+                }
+                OpOutcome::None
+            }
+            KeyCode::Enter => {
+                let op = match &self.connect {
+                    ConnectState::EnterKey { provider, key } => Op::SetApiKey {
+                        provider: provider.clone(),
+                        api_key: key.clone(),
+                    },
+                    ConnectState::SelectProvider => Op::Cancel,
+                };
+                self.overlay = Overlay::None;
+                OpOutcome::Send(op)
+            }
+            _ => OpOutcome::None,
+        }
     }
 
     /// Approve or deny every pending approval, closing the modal.
@@ -567,6 +669,7 @@ impl App {
             Overlay::Context => screens::context::render(self, frame, area),
             Overlay::SessionTree => screens::session_tree::render(self, frame, area),
             Overlay::Palette => screens::palette::render(self, frame, area),
+            Overlay::Connect => screens::connect::render(self, frame, area),
         }
     }
 

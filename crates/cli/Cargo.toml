@@ -38,3 +38,4 @@ async-trait = { workspace = true }
 tokio-stream = { workspace = true }
 anyhow = "1"
 toml = "0.8"
+kaval-vault = { path = "../vault" }

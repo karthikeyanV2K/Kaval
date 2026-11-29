@@ -91,6 +91,8 @@ pub struct App {
     pub zoom: Option<usize>,
     /// Prompt input buffer.
     pub prompt: String,
+    /// Lines scrolled up from the bottom of the transcript (0 = following).
+    pub scroll_back: u16,
     /// Spinner tick counter (advanced by [`App::tick`]).
     pub tick: u64,
     /// Current diff file label.
@@ -152,6 +154,7 @@ impl App {
             preset: GridPreset::TwoCol,
             zoom: None,
             prompt: String::new(),
+            scroll_back: 0,
             tick: 0,
             diff_file: String::new(),
             diff_left: Vec::new(),
@@ -483,6 +486,18 @@ impl App {
                 }
                 OpOutcome::None
             }
+            Action::ScrollUp => {
+                self.scroll_back = self.scroll_back.saturating_add(10);
+                OpOutcome::None
+            }
+            Action::ScrollDown => {
+                self.scroll_back = self.scroll_back.saturating_sub(10);
+                OpOutcome::None
+            }
+            Action::ScrollEnd => {
+                self.scroll_back = 0;
+                OpOutcome::None
+            }
             Action::Char(c) => {
                 if self.overlay == Overlay::Palette {
                     self.palette_query.push(c);
@@ -510,6 +525,7 @@ impl App {
             }
             Action::Submit => {
                 let text = std::mem::take(&mut self.prompt);
+                self.scroll_back = 0;
                 if !text.trim().is_empty() {
                     self.transcript.push(TranscriptLine::User(text.clone()));
                     OpOutcome::Send(Op::SendUserMessage { text })
@@ -537,7 +553,17 @@ impl App {
             return self.handle_connect_key(key);
         }
         let overlay_open = self.overlay != Overlay::None;
-        let action = keymap::map(key, overlay_open);
+        let mut action = keymap::map(key, overlay_open);
+        // Pane hotkeys (z x p [ ] 1-4) only apply in the swarm grid with an empty
+        // prompt; everywhere else those keys are ordinary text.
+        let plain = !key.modifiers.intersects(
+            crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT,
+        );
+        if plain && !(self.swarm && self.prompt.is_empty() && !overlay_open) {
+            if let crossterm::event::KeyCode::Char(c) = key.code {
+                action = Action::Char(c);
+            }
+        }
         self.handle_action(action)
     }
 

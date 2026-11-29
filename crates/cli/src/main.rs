@@ -911,7 +911,16 @@ async fn run_tui(
         }
 
         if event::poll(std::time::Duration::from_millis(10))? {
-            if let CrosstermEvent::Key(key) = event::read()? {
+            let ev = event::read()?;
+            if let CrosstermEvent::Mouse(m) = &ev {
+                use crossterm::event::MouseEventKind;
+                match m.kind {
+                    MouseEventKind::ScrollUp => app.scroll_back = app.scroll_back.saturating_add(3),
+                    MouseEventKind::ScrollDown => app.scroll_back = app.scroll_back.saturating_sub(3),
+                    _ => {}
+                }
+            }
+            if let CrosstermEvent::Key(key) = ev {
                 if matches!(key.code, crossterm::event::KeyCode::Char('c') | crossterm::event::KeyCode::Char('q')
                     if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL))
                 {

@@ -12,7 +12,7 @@ use crate::theme::{self, glyph};
 
 /// Renders the swarm view: grid of agent panes + shared prompt + status footer.
 pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
-    let bands = layout::main_bands(area, app.dock);
+    let bands = layout::main_bands_fit(area, app.dock, crate::screens::main::dock_rows(app));
     let panes = app.visible_panes();
     let grid = crate::grid::compute(bands.transcript, panes.len(), app.preset, area.width, area.height);
 

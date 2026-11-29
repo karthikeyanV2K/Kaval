@@ -147,6 +147,7 @@ fn number_key_jumps_to_pane() {
     let mut app = App::new();
     app.panes.push(kaval_tui::state::Pane::new("a"));
     app.panes.push(kaval_tui::state::Pane::new("b"));
+    app.swarm = true; // pane hotkeys only apply in the swarm grid
     app.handle_key(key(KeyCode::Char('2'), KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Pane(1));
 }
@@ -519,4 +520,36 @@ fn palette_unknown_command_closes_and_sends_nothing() {
     }
     let out = app.handle_action(Action::Submit);
     assert!(matches!(out, kaval_tui::state::OpOutcome::None));
+}
+
+#[test]
+fn plain_letters_typed_in_prompt_are_text_not_hotkeys() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = kaval_tui::App::new();
+    for c in "python box zip [1]".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    assert_eq!(app.prompt, "python box zip [1]");
+}
+
+#[test]
+fn pane_hotkeys_still_work_in_swarm_with_empty_prompt() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = kaval_tui::App::new();
+    app.swarm = true;
+    app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+    assert!(app.prompt.is_empty(), "z is a zoom hotkey in swarm with an empty prompt");
+}
+
+#[test]
+fn page_up_scrolls_and_end_follows() {
+    use kaval_tui::keymap::Action;
+    let mut app = kaval_tui::App::new();
+    app.handle_action(Action::ScrollUp);
+    assert_eq!(app.scroll_back, 10);
+    app.handle_action(Action::ScrollDown);
+    assert_eq!(app.scroll_back, 0);
+    app.handle_action(Action::ScrollUp);
+    app.handle_action(Action::ScrollEnd);
+    assert_eq!(app.scroll_back, 0);
 }

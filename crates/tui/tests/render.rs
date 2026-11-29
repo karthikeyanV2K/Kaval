@@ -104,3 +104,44 @@ fn error_statusline_renders() {
     let out = render_to_string(&app, 100, 40);
     assert!(out.contains("provider 429"), "missing error text\n{out}");
 }
+
+#[test]
+fn transcript_follows_newest_output_when_it_overflows() {
+    use kaval_tui::state::TranscriptLine;
+    let mut app = kaval_tui::App::new();
+    for i in 0..80 {
+        app.transcript.push(TranscriptLine::Assistant(format!("message number {i}")));
+    }
+    let out = render_to_string(&app, 100, 30);
+    assert!(out.contains("message number 79"), "newest line must be visible\n{out}");
+    assert!(!out.contains("message number 0 "), "oldest line scrolled away\n{out}");
+}
+
+#[test]
+fn scrolled_back_transcript_shows_older_lines_and_a_follow_hint() {
+    use kaval_tui::state::TranscriptLine;
+    let mut app = kaval_tui::App::new();
+    for i in 0..80 {
+        app.transcript.push(TranscriptLine::Assistant(format!("message number {i}")));
+    }
+    app.scroll_back = 40;
+    let out = render_to_string(&app, 100, 30);
+    assert!(out.contains("End: follow"), "hint missing\n{out}");
+    // (the dock's ACTIVITY strip always echoes the last two entries, so check the body)
+    assert!(out.contains("message number 31"), "older lines must be visible\n{out}");
+    assert!(!out.contains("message number 50"), "middle lines are off screen\n{out}");
+}
+
+#[test]
+fn multiline_tool_output_is_one_summary_row() {
+    use kaval_tui::state::TranscriptLine;
+    let mut app = kaval_tui::App::new();
+    app.transcript.push(TranscriptLine::ToolDone {
+        name: "grep".into(),
+        detail: "first hit\nsecond hit\nthird hit".into(),
+    });
+    let out = render_to_string(&app, 100, 30);
+    assert!(out.contains("first hit"));
+    assert!(out.contains("(+2 lines)"), "{out}");
+    assert!(!out.contains("third hit"));
+}

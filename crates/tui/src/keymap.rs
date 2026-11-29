@@ -21,6 +21,12 @@ pub enum Action {
     OpenModelPicker,
     /// Open the provider-connection (API key) overlay (`/connect`).
     OpenConnect,
+    /// Scroll the transcript up one page (PageUp / wheel up).
+    ScrollUp,
+    /// Scroll the transcript down one page (PageDown / wheel down).
+    ScrollDown,
+    /// Jump to the newest output and follow it (End).
+    ScrollEnd,
     /// Focus next pane (Tab).
     FocusNext,
     /// Focus previous pane (Shift+Tab) when not changing mode.
@@ -101,6 +107,9 @@ pub fn map(key: KeyEvent, overlay_open: bool) -> Action {
                 Action::FocusNext
             }
         }
+        KeyCode::PageUp => Action::ScrollUp,
+        KeyCode::PageDown => Action::ScrollDown,
+        KeyCode::End => Action::ScrollEnd,
         KeyCode::Enter => Action::Submit,
         KeyCode::Backspace => Action::Backspace,
         KeyCode::Char(c) => {

@@ -12,7 +12,7 @@ use crate::theme::{self, glyph};
 
 /// Renders the main (single-agent) screen.
 pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
-    let bands = layout::main_bands(area, app.dock);
+    let bands = layout::main_bands_fit(area, app.dock, dock_rows(app));
     render_header(app, frame, bands.header);
     render_transcript(app, frame, bands.transcript);
     if bands.dock.height > 0 {
@@ -35,7 +35,8 @@ fn render_header(app: &crate::App, frame: &mut Frame, area: Rect) {
     } else {
         app.model.clone()
     };
-    let left = format!("{} kaval - ~/proj - main - {} ", glyph::AGENT, model);
+    let (dir, branch) = workspace_label();
+    let left = format!("{} kaval - {} - {} - {} ", glyph::AGENT, dir, branch, model);
     let right = format!(
         " ctx {}%   {}   {} tok   jobs {} ",
         app.ctx_pct,
@@ -51,10 +52,52 @@ fn render_header(app: &crate::App, frame: &mut Frame, area: Rect) {
     frame.render_widget(p, area);
 }
 
+/// Workspace directory name and git branch, resolved once per process.
+fn workspace_label() -> &'static (String, String) {
+    static LABEL: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    LABEL.get_or_init(|| {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let dir = cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "/".to_string());
+        let mut branch = "no-git".to_string();
+        let mut cur = Some(cwd.as_path());
+        while let Some(d) = cur {
+            if let Ok(head) = std::fs::read_to_string(d.join(".git").join("HEAD")) {
+                let head = head.trim();
+                branch = head
+                    .strip_prefix("ref: refs/heads/")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| head.chars().take(7).collect());
+                break;
+            }
+            cur = d.parent();
+        }
+        (dir, branch)
+    })
+}
+
+/// First non-empty line of a tool result, truncated, with a "(+N lines)" tail.
+fn one_line(text: &str, max: usize) -> String {
+    let mut it = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = it.next().unwrap_or("");
+    let more = it.count();
+    let mut out: String = first.chars().take(max).collect();
+    if first.chars().count() > max {
+        out.push('…');
+    }
+    if more > 0 {
+        out.push_str(&format!("  (+{more} lines)"));
+    }
+    out
+}
+
 fn render_transcript(app: &crate::App, frame: &mut Frame, area: Rect) {
     if area.height == 0 {
         return;
     }
+    let tool_w = (area.width as usize).saturating_sub(16).max(20);
     let mut lines: Vec<Line> = Vec::new();
     for entry in &app.transcript {
         match entry {
@@ -72,11 +115,11 @@ fn render_transcript(app: &crate::App, frame: &mut Frame, area: Rect) {
             ])),
             TranscriptLine::ToolDone { name, detail } => lines.push(Line::from(vec![
                 Span::styled(format!("  {} {}  ", glyph::DONE, name), theme::fg(theme::success())),
-                Span::styled(detail.clone(), theme::fg(theme::dim())),
+                Span::styled(one_line(detail, tool_w), theme::fg(theme::dim())),
             ])),
             TranscriptLine::ToolRunning { name, detail, .. } => lines.push(Line::from(vec![
                 Span::styled(format!("  {} {}  ", theme::spinner(app.tick), name), theme::fg(theme::accent())),
-                Span::styled(detail.clone(), theme::fg(theme::dim())),
+                Span::styled(one_line(detail, tool_w), theme::fg(theme::dim())),
             ])),
             TranscriptLine::Note(text) => lines.push(Line::from(Span::styled(
                 format!("  {text}"),
@@ -91,7 +134,22 @@ fn render_transcript(app: &crate::App, frame: &mut Frame, area: Rect) {
         )));
     }
     let p = Paragraph::new(lines).wrap(Wrap { trim: false });
-    frame.render_widget(p, area);
+    // Bottom-anchored: always show the newest output unless the user scrolled up.
+    let total = p.line_count(area.width).min(u16::MAX as usize) as u16;
+    let max_scroll = total.saturating_sub(area.height);
+    let back = app.scroll_back.min(max_scroll);
+    frame.render_widget(p.scroll((max_scroll - back, 0)), area);
+    if back > 0 {
+        let hint = format!(" ↑ {back} lines up · End: follow ");
+        let w = hint.chars().count() as u16;
+        if area.width > w {
+            let r = Rect::new(area.x + area.width - w, area.y, w, 1);
+            frame.render_widget(
+                Paragraph::new(Span::styled(hint, theme::bold_fg(theme::warning()))),
+                r,
+            );
+        }
+    }
 }
 
 fn render_dock(app: &crate::App, frame: &mut Frame, area: Rect) {
@@ -115,18 +173,38 @@ fn render_compact_dock(app: &crate::App, frame: &mut Frame, area: Rect) {
         Span::raw("  "),
         Span::styled(job_str, theme::fg(theme::dim())),
     ]);
-    let row2 = Line::from(Span::styled("poll #7  Alt+T", theme::fg(theme::dim())));
+    let row2_text = match job {
+        Some(j) => format!("polling {}  Alt+T", j.display_id()),
+        None => "Alt+T dock".to_string(),
+    };
+    let row2 = Line::from(Span::styled(row2_text, theme::fg(theme::dim())));
     let p = Paragraph::new(vec![row1, row2]);
     frame.render_widget(p, area);
 }
 
-fn render_expanded_dock(app: &crate::App, frame: &mut Frame, area: Rect) {
+/// Heights of the expanded dock sections: tasks, activity, jobs, poll.
+fn dock_section_heights(app: &crate::App) -> [u16; 4] {
     let tasks_h = if app.todos.is_empty() { 0 } else { (app.todos.len() as u16 + 1).min(6) };
-    let activity_h = if app.transcript.is_empty() { 0 } else { 3 };
+    // The strip only earns its rows while a tool is actually running; finished
+    // calls already appear in the transcript.
+    let running = app
+        .transcript
+        .iter()
+        .any(|l| matches!(l, TranscriptLine::ToolRunning { .. }));
+    let activity_h = if running { 3 } else { 0 };
     let jobs_h = if app.jobs.is_empty() { 0 } else { (app.jobs.len() as u16 + 1).min(5) };
     let poll_h = if app.running_jobs() > 0 { 1 } else { 0 };
+    [tasks_h, activity_h, jobs_h, poll_h]
+}
 
-    let heights = [tasks_h, activity_h, jobs_h, poll_h];
+/// Rows the expanded dock needs for its content.
+pub(crate) fn dock_rows(app: &crate::App) -> u16 {
+    dock_section_heights(app).iter().sum()
+}
+
+fn render_expanded_dock(app: &crate::App, frame: &mut Frame, area: Rect) {
+    let heights = dock_section_heights(app);
+    let [tasks_h, activity_h, jobs_h, poll_h] = heights;
     let rects = layout::dock_sections(area, heights);
 
     if tasks_h > 0 {
@@ -169,8 +247,8 @@ fn render_activity(app: &crate::App, frame: &mut Frame, area: Rect) {
     let mut lines = vec![Line::from(Span::styled("ACTIVITY", theme::bold_fg(theme::accent())))];
     for entry in app.transcript.iter().rev().take(2).rev() {
         let text = match entry {
-            TranscriptLine::ToolDone { name, detail } => format!("✓ {name}  {detail}"),
-            TranscriptLine::ToolRunning { name, detail, .. } => format!("{} {name}  {detail}", theme::spinner(app.tick)),
+            TranscriptLine::ToolDone { name, detail } => format!("✓ {name}  {}", one_line(detail, 80)),
+            TranscriptLine::ToolRunning { name, detail, .. } => format!("{} {name}  {}", theme::spinner(app.tick), one_line(detail, 80)),
             TranscriptLine::User(t) => format!("❯ you  {t}"),
             TranscriptLine::Assistant(t) => format!("◆ kaval  {t}"),
             TranscriptLine::Plan(t) => format!("◇ plan  {t}"),

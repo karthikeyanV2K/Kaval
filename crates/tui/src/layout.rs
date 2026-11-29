@@ -37,6 +37,12 @@ pub struct MainBands {
 /// the budget: `min(18, H-16)` when expanded and it fits, else 2 rows when
 /// compact and it fits, else 0 (hidden).
 pub fn main_bands(area: Rect, dock: DockState) -> MainBands {
+    main_bands_fit(area, dock, u16::MAX)
+}
+
+/// Like [`main_bands`] but an expanded dock never takes more rows than its
+/// content needs (`content_rows`), so short content does not waste the screen.
+pub fn main_bands_fit(area: Rect, dock: DockState, content_rows: u16) -> MainBands {
     let h = area.height;
     let header_h = if h >= 1 { 1 } else { 0 };
     let pf_h = PROMPT_FOOTER_ROWS.min(h.saturating_sub(header_h));
@@ -44,7 +50,10 @@ pub fn main_bands(area: Rect, dock: DockState) -> MainBands {
     let footer_h = pf_h.saturating_sub(prompt_h);
 
     let body_and_dock = h.saturating_sub(header_h + pf_h);
-    let dock_h = dock_height(dock, h);
+    let mut dock_h = dock_height(dock, h);
+    if dock == DockState::Expanded {
+        dock_h = dock_h.min(content_rows);
+    }
     let transcript_h = body_and_dock.saturating_sub(dock_h);
 
     let y = area.y;

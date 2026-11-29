@@ -60,7 +60,7 @@ struct Args {
     #[arg(long, env = "KAVAL_SANDBOX_MODE")]
     sandbox_mode: Option<String>,
 
-    /// Maximum agents in swarm
+    /// Maximum agents in swarm (default 1 = lead only; N>1 spawns builders/reviewer, each a provider call stream + git worktree)
     #[arg(long, env = "KAVAL_MAX_AGENTS")]
     max_agents: Option<usize>,
 
@@ -128,9 +128,30 @@ enum AuthAction {
 async fn main() -> anyhow::Result<()> {
     // Initialize tracing
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    FmtSubscriber::builder().with_env_filter(filter).init();
-
     let args = Args::parse();
+    // The TUI owns the terminal: logs must never be written to it (they corrupt
+    // the alternate screen). TUI mode logs to a file; headless logs to stderr.
+    if args.headless {
+        FmtSubscriber::builder()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init();
+    } else {
+        let dir = dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("kaval");
+        let _ = std::fs::create_dir_all(&dir);
+        match std::fs::OpenOptions::new().create(true).append(true).open(dir.join("kaval.log")) {
+            Ok(file) => FmtSubscriber::builder()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .init(),
+            Err(_) => FmtSubscriber::builder()
+                .with_env_filter(EnvFilter::new("off"))
+                .init(),
+        }
+    }
 
     // `kaval auth ...` manages the vault and never starts the agent.
     if let Some(Commands::Auth { action }) = &args.command {
@@ -175,7 +196,9 @@ async fn main() -> anyhow::Result<()> {
     let model = config.model.ok_or_anyhow("model not configured")?;
     let api_key = resolve_api_key(config.api_key.as_deref(), &provider, config.api_key_env.as_deref())?;
     let sandbox_mode = config.sandbox_mode.unwrap_or(config::SandboxModeConfig::WorkspaceWrite);
-    let max_agents = config.max_agents.unwrap_or(4);
+    // Sub-agents are opt-in (each one is a full provider call stream plus a git
+    // worktree): default is the lead only. Use --max-agents N (N>1) to fan out.
+    let max_agents = config.max_agents.unwrap_or(1);
     let token_budget = config.token_budget.unwrap_or(200_000);
     let approval_timeout = config.approval_timeout_secs.unwrap_or(60);
 

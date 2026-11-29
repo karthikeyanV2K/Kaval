@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
-use crate::adapters::{role_str, sse_events, split_system};
+use crate::adapters::{role_str, sse_events_multi, split_system};
 use crate::error::{ProviderError, Result};
 use crate::provider::{EventStream, Provider};
 use crate::types::{ChatRequest, ChatResponse, Message, Role, StreamEvent, ToolCall, Usage};
@@ -88,7 +88,8 @@ impl Provider for OpenAiChat {
                 body: truncate(&text),
             });
         }
-        Ok(sse_events(response, parse_delta))
+        let mut ids: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+        Ok(sse_events_multi(response, move |v| parse_delta_multi(v, &mut ids)))
     }
 }
 
@@ -232,24 +233,46 @@ fn parse_usage(value: &Value) -> Usage {
     }
 }
 
-fn parse_delta(value: &Value) -> Option<StreamEvent> {
-    let choice = value.get("choices")?.as_array()?.first()?;
+/// Parse one streamed chunk into events. Handles several tool calls per chunk
+/// and continuation chunks that carry only an `index` (real APIs send the id
+/// once, on the first fragment of each call).
+fn parse_delta_multi(
+    value: &Value,
+    ids: &mut std::collections::HashMap<u64, String>,
+) -> Vec<StreamEvent> {
+    let mut out = Vec::new();
+    let Some(choice) = value.get("choices").and_then(|c| c.as_array()).and_then(|a| a.first()) else {
+        // usage-only chunk (stream_options.include_usage)
+        if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
+            out.push(StreamEvent::Done(parse_usage(usage)));
+        }
+        return out;
+    };
 
     if let Some(delta) = choice.get("delta") {
         if let Some(text) = delta.get("content").and_then(|v| v.as_str()) {
             if !text.is_empty() {
-                return Some(StreamEvent::TextDelta(text.to_string()));
+                out.push(StreamEvent::TextDelta(text.to_string()));
             }
         }
         if let Some(calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-            if let Some(call) = calls.first() {
+            for call in calls {
                 let index = call.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
-                let id = call
+                let given = call
                     .get("id")
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("call_{index}"));
+                    .map(str::to_string);
+                let id = match given {
+                    Some(id) => {
+                        ids.insert(index, id.clone());
+                        id
+                    }
+                    None => ids
+                        .get(&index)
+                        .cloned()
+                        .unwrap_or_else(|| format!("call_{index}")),
+                };
                 let function = call.get("function");
                 let name = function
                     .and_then(|f| f.get("name"))
@@ -261,21 +284,15 @@ fn parse_delta(value: &Value) -> Option<StreamEvent> {
                     .and_then(|v| v.as_str())
                     .unwrap_or_default()
                     .to_string();
-                return Some(StreamEvent::ToolCallDelta {
-                    id,
-                    name,
-                    args_fragment,
-                });
+                out.push(StreamEvent::ToolCallDelta { id, name, args_fragment });
             }
         }
     }
 
-    if let Some(usage) = value.get("usage") {
-        if choice.get("delta").is_some() {
-            return Some(StreamEvent::Done(parse_usage(usage)));
-        }
+    if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
+        out.push(StreamEvent::Done(parse_usage(usage)));
     }
-    None
+    out
 }
 
 fn truncate(text: &str) -> String {
@@ -340,3 +357,48 @@ mod tests {
         assert_eq!(response.usage.unwrap().total, 8);
     }
 }
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parallel_calls_in_one_chunk_are_all_emitted() {
+        let mut ids = Default::default();
+        let v = json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"a","type":"function","function":{"name":"read_file","arguments":"{}"}},
+            {"index":1,"id":"b","type":"function","function":{"name":"grep","arguments":"{}"}}]}}]});
+        let ev = parse_delta_multi(&v, &mut ids);
+        assert_eq!(ev.len(), 2);
+    }
+
+    #[test]
+    fn continuation_chunks_without_id_attach_to_the_first_calls_id() {
+        let mut ids = Default::default();
+        let first = json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"id":"call_xyz","function":{"name":"shell","arguments":"{\"comm"}}]}}]});
+        let cont = json!({"choices":[{"delta":{"tool_calls":[
+            {"index":0,"function":{"arguments":"and\":\"ls\"}"}}]}}]});
+        let mut all = parse_delta_multi(&first, &mut ids);
+        all.extend(parse_delta_multi(&cont, &mut ids));
+        let merged = crate::quirks::merge_stream_events(&all);
+        assert_eq!(merged.len(), 1, "one call, not two: {merged:?}");
+        match &merged[0] {
+            StreamEvent::ToolCallDelta { id, name, args_fragment } => {
+                assert_eq!(id, "call_xyz");
+                assert_eq!(name, "shell");
+                assert_eq!(args_fragment, "{\"command\":\"ls\"}");
+            }
+            e => panic!("{e:?}"),
+        }
+    }
+
+    #[test]
+    fn usage_only_chunk_yields_done() {
+        let mut ids = Default::default();
+        let v = json!({"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}});
+        assert!(matches!(parse_delta_multi(&v, &mut ids)[..], [StreamEvent::Done(_)]));
+    }
+}
+

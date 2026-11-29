@@ -9,8 +9,8 @@ use crate::theme;
 
 /// Renders the context inspector overlay.
 pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
-    let total_kb = app.context_kb();
-    let cap_kb = app.budget.token_budget as f32 / 1000.0;
+    let total_kb = app.context_kb().max(0.0);
+    let cap_kb = (app.budget.token_budget as f32 / 1000.0).max(0.0);
     let title = format!(" Context {:.0}k / {:.0}k ", total_kb, cap_kb);
     let block = crate::screens::titled_block(&title);
     let inner = block.inner(area);

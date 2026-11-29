@@ -181,6 +181,13 @@ impl AgentLoop {
         self.handle()
     }
 
+    /// Stream a fresh stats snapshot to the live sink (header/statusline).
+    pub fn emit_stats(&self) {
+        if let Some(tx) = &self.sink {
+            let _ = tx.send(self.stats_event());
+        }
+    }
+
     /// Builds an [`Event::Stats`] snapshot from the live engine state.
     ///
     /// The model name comes from the active target model, the context

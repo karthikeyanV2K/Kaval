@@ -69,6 +69,8 @@ pub fn map(key: KeyEvent, overlay_open: bool) -> Action {
             KeyCode::Char('j') => Action::OpenJobs,
             KeyCode::Char('c') => Action::OpenContext,
             KeyCode::Char('b') => Action::OpenSessionTree,
+            // Ctrl+M is Enter on most terminals, so the picker also has Alt+M.
+            KeyCode::Char('m') => Action::OpenModelPicker,
             _ => Action::None,
         };
     }

@@ -28,7 +28,37 @@ const COMMANDS: &[Cmd] = &[
     Cmd { name: "/rewind", desc: "rewind files + chat" },
     Cmd { name: "/budget", desc: "budget status" },
     Cmd { name: "/spec", desc: "tool spec" },
+    Cmd { name: "/connect", desc: "add provider API key" },
 ];
+
+/// Commands matching `query` (name or description, case-insensitive).
+fn matches(query: &str) -> Vec<&'static Cmd> {
+    let q = query.trim().to_lowercase();
+    let q = q.trim_start_matches('/');
+    COMMANDS
+        .iter()
+        .filter(|c| q.is_empty() || c.name.trim_start_matches('/').contains(q) || c.desc.contains(q))
+        .collect()
+}
+
+/// The action for the best match of `query` (exact command name wins).
+pub fn resolve(query: &str) -> Option<crate::keymap::Action> {
+    use crate::keymap::Action;
+    let q = query.trim().to_lowercase();
+    let list = matches(&q);
+    let exact = list.iter().find(|c| c.name == q || c.name.trim_start_matches('/') == q.trim_start_matches('/'));
+    let cmd = exact.copied().or_else(|| list.first().copied())?;
+    Some(match cmd.name {
+        "/model" | "/models" => Action::OpenModelPicker,
+        "/monitor" => Action::CycleDock,
+        "/jobs" => Action::OpenJobs,
+        "/agents" => Action::ToggleSwarm,
+        "/context" | "/budget" => Action::OpenContext,
+        "/branch" | "/rewind" => Action::OpenSessionTree,
+        "/connect" => Action::OpenConnect,
+        _ => Action::None,
+    })
+}
 
 /// Renders the command palette overlay.
 pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {

@@ -55,6 +55,7 @@ pub fn spawn(
         let mut queue: VecDeque<String> = VecDeque::new();
         let mut pending_jobs: VecDeque<CompletionEvent> = VecDeque::new();
 
+        let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
         'outer: loop {
             // ---- idle: pick the next piece of work ----
             let text = if let Some(t) = queue.pop_front() {
@@ -96,6 +97,7 @@ pub fn spawn(
                         }
                     },
                     got = job_rx.recv() => { if let Ok(e) = got { pending_jobs.push_back(e); } continue }
+                    _ = stats_tick.tick() => { agent.emit_stats(); continue }
                 }
             };
 

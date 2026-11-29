@@ -493,3 +493,30 @@ fn providers_event_populates_providers() {
     assert_eq!(app.providers[1].id, "openai");
     assert!(!app.providers[1].has_key);
 }
+
+#[test]
+fn palette_typing_filters_and_enter_runs_command_without_sending_to_model() {
+    use kaval_tui::keymap::Action;
+    let mut app = kaval_tui::App::new();
+    app.handle_action(Action::OpenPalette);
+    for c in "jobs".chars() {
+        app.handle_action(Action::Char(c));
+    }
+    assert_eq!(app.palette_query, "jobs");
+    assert!(app.prompt.is_empty(), "palette text must not leak into the prompt");
+    let out = app.handle_action(Action::Submit);
+    assert!(matches!(out, kaval_tui::state::OpOutcome::None), "no op sent to the engine");
+    assert_eq!(app.overlay, kaval_tui::Overlay::Jobs);
+}
+
+#[test]
+fn palette_unknown_command_closes_and_sends_nothing() {
+    use kaval_tui::keymap::Action;
+    let mut app = kaval_tui::App::new();
+    app.handle_action(Action::OpenPalette);
+    for c in "zzzz".chars() {
+        app.handle_action(Action::Char(c));
+    }
+    let out = app.handle_action(Action::Submit);
+    assert!(matches!(out, kaval_tui::state::OpOutcome::None));
+}

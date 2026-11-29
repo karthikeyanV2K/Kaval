@@ -211,25 +211,49 @@ mod imp {
         parent_fd: i32,
     }
 
+    const PR_SET_NO_NEW_PRIVS: i64 = 38;
+
+    /// Add a `path_beneath` rule. `access` must only contain flags valid for the
+    /// path type (file-only flags for non-directories).
+    fn allow_path(ruleset_fd: i64, path: &Path, access: u64) -> std::result::Result<(), String> {
+        use std::os::unix::io::AsRawFd;
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(_) => return Ok(()), // path absent on this system: nothing to allow
+        };
+        let rule = PathBeneathAttr {
+            allowed_access: access,
+            parent_fd: file.as_raw_fd(),
+        };
+        let r = unsafe {
+            syscall(
+                SYS_LANDLOCK_ADD_RULE,
+                ruleset_fd,
+                LANDLOCK_RULE_PATH_BENEATH,
+                &rule as *const PathBeneathAttr,
+                0u32,
+            )
+        };
+        if r < 0 {
+            return Err(format!("landlock add_rule {}: {}", path.display(), std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    /// Confine writes. Fails closed: if Landlock is available (ABI >= 1) but
+    /// cannot be applied, the command is NOT run unconfined. Only a kernel
+    /// without Landlock falls back to the portable path guard.
     fn apply_landlock(mode: SandboxMode, workspace: &Path) -> std::result::Result<(), String> {
         if mode == SandboxMode::FullAccess {
             return Ok(());
         }
-        // Probe ABI; if Landlock is unavailable, fail open (best effort).
         let abi = unsafe {
-            syscall(
-                SYS_LANDLOCK_CREATE_RULESET,
-                0 as *const u8,
-                0 as usize,
-                1u32,
-            )
+            syscall(SYS_LANDLOCK_CREATE_RULESET, 0 as *const u8, 0 as usize, 1u32)
         };
         if abi < 1 {
-            return Ok(());
+            return Ok(()); // unsupported kernel: portable guard only
         }
-        let attr = RulesetAttr {
-            handled_access_fs: WRITE_ACCESS,
-        };
+        let attr = RulesetAttr { handled_access_fs: WRITE_ACCESS };
         let fd = unsafe {
             syscall(
                 SYS_LANDLOCK_CREATE_RULESET,
@@ -239,30 +263,22 @@ mod imp {
             )
         };
         if fd < 0 {
-            return Ok(());
+            return Err(format!("landlock create_ruleset: {}", std::io::Error::last_os_error()));
         }
         if mode == SandboxMode::WorkspaceWrite {
-            let file = std::fs::File::open(workspace)
-                .map_err(|e| format!("open workspace for landlock: {e}"))?;
-            use std::os::unix::io::AsRawFd;
-            let rule = PathBeneathAttr {
-                allowed_access: WRITE_ACCESS,
-                parent_fd: file.as_raw_fd(),
-            };
-            let r = unsafe {
-                syscall(
-                    SYS_LANDLOCK_ADD_RULE,
-                    fd as i64,
-                    LANDLOCK_RULE_PATH_BENEATH,
-                    &rule as *const PathBeneathAttr,
-                    0u32,
-                )
-            };
-            if r < 0 {
-                return Ok(());
-            }
+            allow_path(fd, workspace, WRITE_ACCESS)?;
         }
-        let _ = unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, fd, 0u32) };
+        // Harmless device sinks every shell needs (`> /dev/null`, entropy).
+        for dev in ["/dev/null", "/dev/zero", "/dev/tty", "/dev/urandom", "/dev/random"] {
+            allow_path(fd, Path::new(dev), ACCESS_WRITE_FILE)?;
+        }
+        // Required for an unprivileged process to restrict itself.
+        if unsafe { syscall(157 /* prctl */, PR_SET_NO_NEW_PRIVS, 1i64, 0i64, 0i64, 0i64) } < 0 {
+            return Err(format!("prctl(NO_NEW_PRIVS): {}", std::io::Error::last_os_error()));
+        }
+        if unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, fd, 0u32) } < 0 {
+            return Err(format!("landlock restrict_self: {}", std::io::Error::last_os_error()));
+        }
         Ok(())
     }
 
@@ -656,15 +672,19 @@ mod tests {
         if super::imp::landlock_abi() >= 1 {
             // Real Landlock enforcement: the inside write lands on disk and the
             // outside write is blocked by the kernel.
+            // The env pre-creates both canaries with "{}\n", so check contents,
+            // not existence.
             try_write(&sb, &inside);
-            assert!(
-                inside.exists(),
+            assert_eq!(
+                std::fs::read_to_string(&inside).unwrap(),
+                "hi",
                 "a write inside the workspace must succeed under Landlock"
             );
 
             try_write(&sb, &outside);
-            assert!(
-                !outside.exists(),
+            assert_eq!(
+                std::fs::read_to_string(&outside).unwrap(),
+                "{}\n",
                 "a write outside the workspace must be blocked by Landlock"
             );
         } else {

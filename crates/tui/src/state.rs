@@ -18,7 +18,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// Cycles to the next mode in plan â†’ edit â†’ auto order.
+    /// Cycles to the next mode in plan → edit → auto order.
     pub fn next(self) -> Self {
         match self {
             Mode::Plan => Mode::Edit,
@@ -49,7 +49,7 @@ pub enum DockState {
 }
 
 impl DockState {
-    /// Cycles off â†’ compact â†’ expanded â†’ off.
+    /// Cycles off → compact → expanded → off.
     pub fn cycle(self) -> Self {
         match self {
             DockState::Off => DockState::Compact,
@@ -92,12 +92,12 @@ impl Job {
     /// Returns a short state glyph + word, e.g. `running`.
     ///
     /// The spinner glyph is only shown while the job is [`JobState::Running`];
-    /// terminated jobs show a static âœ“/âœ— so no animation leaks into the row.
+    /// terminated jobs show a static ✓/✗ so no animation leaks into the row.
     pub fn state_label(&self) -> String {
         match &self.state {
-            JobState::Running => "â ¹ running".to_string(),
-            JobState::Completed { exit_code } => format!("âœ“ done ({exit_code})"),
-            JobState::Failed { exit_code } => format!("âœ— failed ({exit_code})"),
+            JobState::Running => "⠹ running".to_string(),
+            JobState::Completed { exit_code } => format!("✓ done ({exit_code})"),
+            JobState::Failed { exit_code } => format!("✗ failed ({exit_code})"),
         }
     }
 
@@ -268,11 +268,11 @@ impl AgentState {
     /// Header glyph for this state.
     pub fn glyph(self) -> &'static str {
         match self {
-            AgentState::Running => "â ¹",
-            AgentState::Waiting => "â—‹",
+            AgentState::Running => "⠹",
+            AgentState::Waiting => "○",
             AgentState::NeedsApproval => "?",
-            AgentState::Done => "âœ“",
-            AgentState::Failed => "âœ—",
+            AgentState::Done => "✓",
+            AgentState::Failed => "✗",
         }
     }
 

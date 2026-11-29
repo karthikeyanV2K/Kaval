@@ -484,21 +484,32 @@ impl App {
                 OpOutcome::None
             }
             Action::Char(c) => {
-                self.prompt.push(c);
+                if self.overlay == Overlay::Palette {
+                    self.palette_query.push(c);
+                } else {
+                    self.prompt.push(c);
+                }
                 OpOutcome::None
             }
             Action::Backspace => {
-                self.prompt.pop();
+                if self.overlay == Overlay::Palette {
+                    self.palette_query.pop();
+                } else {
+                    self.prompt.pop();
+                }
                 OpOutcome::None
+            }
+            Action::Submit if self.overlay == Overlay::Palette => {
+                // Run the best match; never forward palette text to the model.
+                let query = std::mem::take(&mut self.palette_query);
+                self.overlay = Overlay::None;
+                match crate::screens::palette::resolve(&query) {
+                    Some(action) => self.handle_action(action),
+                    None => OpOutcome::None,
+                }
             }
             Action::Submit => {
                 let text = std::mem::take(&mut self.prompt);
-                if self.overlay == Overlay::Palette && text.trim() == "/connect" {
-                    self.overlay = Overlay::Connect;
-                    self.connect = ConnectState::SelectProvider;
-                    self.connect_cursor = 0;
-                    return OpOutcome::None;
-                }
                 if !text.trim().is_empty() {
                     self.transcript.push(TranscriptLine::User(text.clone()));
                     OpOutcome::Send(Op::SendUserMessage { text })

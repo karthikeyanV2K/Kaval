@@ -123,6 +123,21 @@ fn build_body(req: &ChatRequest, max_tokens: u32, stream: bool) -> Value {
 }
 
 fn wire_message(message: &Message) -> Value {
+    // Anthropic carries tool results as `tool_result` blocks in a user turn;
+    // `tool_use_id` must match the originating `tool_use` block.
+    if message.role == Role::Tool {
+        if let Some(id) = &message.tool_call_id {
+            return json!({
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": id,
+                    "content": message.content,
+                }]
+            });
+        }
+        return json!({ "role": "user", "content": message.content });
+    }
     let role = match message.role {
         Role::Assistant => "assistant",
         _ => "user",
@@ -190,6 +205,7 @@ fn parse_message(value: &Value) -> Result<ChatResponse> {
         } else {
             Some(tool_calls)
         },
+        tool_call_id: None,
     };
     let finish_reason = value
         .get("stop_reason")

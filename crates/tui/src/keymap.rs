@@ -47,6 +47,14 @@ pub enum Action {
     Backspace,
     /// Close the top overlay (Esc when an overlay is open).
     CloseOverlay,
+    /// Scroll the transcript back (PageUp).
+    ScrollUp,
+    /// Scroll the transcript forward (PageDown).
+    ScrollDown,
+    /// Jump to the oldest line (Home).
+    ScrollTop,
+    /// Return to following new output (End).
+    ScrollEnd,
     /// No binding.
     None,
 }
@@ -79,6 +87,10 @@ pub fn map(key: KeyEvent, overlay_open: bool) -> Action {
     }
 
     match key.code {
+        KeyCode::PageUp => Action::ScrollUp,
+        KeyCode::PageDown => Action::ScrollDown,
+        KeyCode::Home => Action::ScrollTop,
+        KeyCode::End => Action::ScrollEnd,
         KeyCode::Esc => {
             if overlay_open {
                 Action::CloseOverlay

@@ -28,6 +28,12 @@ pub struct Message {
     /// Tool calls requested by the assistant, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
+    /// For [`Role::Tool`] messages: the id of the [`ToolCall`] this answers.
+    ///
+    /// Providers reject tool results that are not correlated with the call
+    /// that produced them, so this must survive the round trip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl Message {
@@ -37,6 +43,17 @@ impl Message {
             role,
             content: content.into(),
             tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    /// Construct a tool-result message answering `call_id`.
+    pub fn tool(call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: Role::Tool,
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: Some(call_id.into()),
         }
     }
 

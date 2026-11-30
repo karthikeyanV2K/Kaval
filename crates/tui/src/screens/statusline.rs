@@ -1,10 +1,14 @@
-//! Footer statusline with normal / budget / error states (README section 11).
+//! Footer statusline: measurements on top, key hints below.
+//!
+//! Three states share the top row: normal, budget mode, and error. The hint
+//! row is always present so the keyboard map is discoverable.
 
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
+use crate::screens::{self, fill, hint_bar};
 use crate::theme;
 
 /// Renders the footer statusline, choosing the state from app data.
@@ -12,66 +16,107 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
     if area.height == 0 {
         return;
     }
-    let line = if let Some(err) = &app.error {
+    fill(frame, area, theme::bar());
+
+    let top = if let Some(err) = &app.error {
         error_line(err)
     } else if app.budget.budget_mode {
         budget_line(app)
     } else {
-        normal_line(app)
+        normal_line(app, area.width)
     };
-    frame.render_widget(Paragraph::new(line), area);
+    let top_area = Rect { height: 1, ..area };
+    frame.render_widget(Paragraph::new(top), top_area);
+
+    if area.height > 1 {
+        // Drop the least important hints first instead of clipping mid-word.
+        let hints = if area.width >= 124 {
+            hint_bar(&[
+                ("enter", "send"),
+                ("esc", "cancel"),
+                ("shift+tab", "mode"),
+                ("alt+t", "dock"),
+                ("alt+a", "agents"),
+                ("ctrl+k", "commands"),
+                ("ctrl+c", "quit"),
+            ])
+        } else if area.width >= 92 {
+            hint_bar(&[
+                ("enter", "send"),
+                ("esc", "cancel"),
+                ("alt+t", "dock"),
+                ("ctrl+k", "commands"),
+            ])
+        } else {
+            hint_bar(&[("enter", "send"), ("esc", "cancel"), ("alt+t", "dock")])
+        };
+        let hint_area = Rect {
+            y: area.y + 1,
+            height: 1,
+            ..area
+        };
+        frame.render_widget(Paragraph::new(hints), hint_area);
+    }
 }
 
-fn normal_line(app: &crate::App) -> Line<'static> {
+fn normal_line(app: &crate::App, width: u16) -> Line<'static> {
     let ctx = (app.budget.token_frac() * 100.0).round() as u32;
-    let spans = vec![
-        Span::styled(format!(" {} ", app.mode.label()), theme::fg(theme::accent())),
-        Span::styled("│", theme::fg(theme::dim())),
-        Span::styled(format!(" ctx {}% ", ctx), theme::fg(theme::dim())),
-        Span::styled("│", theme::fg(theme::dim())),
-        Span::styled(format!(" {} ", app.budget.money()), theme::fg(theme::dim())),
-        Span::styled("│", theme::fg(theme::dim())),
+    let elapsed = format!(
+        "{:02}:{:02}",
+        app.budget.elapsed_secs / 60,
+        app.budget.elapsed_secs % 60
+    );
+    let left = vec![
         Span::styled(
-            format!(" {} tok ", app.budget.tokens / 1000),
-            theme::fg(theme::dim()),
+            format!(" {} ", app.mode.label()),
+            theme::soft_chip(screens::mode_color(app.mode)),
         ),
-        Span::styled("│", theme::fg(theme::dim())),
-        Span::styled(format!(" agents {} ", app.panes.len()), theme::fg(theme::dim())),
-        Span::styled("│", theme::fg(theme::dim())),
-        Span::styled(format!(" jobs {} ", app.running_jobs()), theme::fg(theme::dim())),
-        Span::styled("│", theme::fg(theme::dim())),
-        Span::styled(" Alt+T dock  Alt+A agents  ? ", theme::fg(theme::dim())),
+        Span::styled("  │  ", theme::fg(theme::border())),
+        Span::styled("ctx ", theme::muted()),
+        Span::styled(theme::meter(app.budget.token_frac(), 6), theme::fg(theme::success())),
+        Span::styled(format!(" {ctx}%"), theme::muted()),
+        Span::styled("  │  ", theme::fg(theme::border())),
+        Span::styled(format!("{}k tok", app.budget.tokens / 1000), theme::muted()),
+        Span::styled("  │  ", theme::fg(theme::border())),
+        Span::styled(screens::count(app.panes.len(), "agent"), theme::muted()),
+        Span::styled("  │  ", theme::fg(theme::border())),
+        Span::styled(screens::count(app.running_jobs(), "job"), theme::muted()),
     ];
-    Line::from(spans)
+    let right = vec![
+        Span::styled(app.budget.money(), theme::fg(theme::text())),
+        Span::styled(format!("  {elapsed} "), theme::muted()),
+    ];
+    screens::bar_line(left, right, width)
 }
 
 fn budget_line(app: &crate::App) -> Line<'static> {
-    let frac = app.budget.token_frac();
-    let filled = (frac * 10.0) as usize;
-    let mut bar = String::new();
-    for i in 0..10 {
-        bar.push(if i < filled { '▮' } else { '▯' });
-    }
     let remain = app.budget.time_cap_secs.saturating_sub(app.budget.elapsed_secs);
-    let spans = vec![
-        Span::styled(" budget ", theme::fg(theme::warning())),
+    Line::from(vec![
+        Span::styled(" budget ", theme::chip(theme::warning())),
         Span::styled(
-            format!("{} / {} {} ", app.budget.money(), format_cap(app.budget.cap), bar),
+            format!(
+                "  {} / {}  ",
+                app.budget.money(),
+                format_cap(app.budget.cap)
+            ),
             theme::fg(theme::warning()),
         ),
         Span::styled(
-            format!("{:01}:{:02} ", remain / 60, remain % 60),
-            theme::fg(theme::dim()),
+            theme::meter(app.budget.token_frac(), 8),
+            theme::fg(theme::warning()),
         ),
-        Span::styled("│ pause at 85% ", theme::fg(theme::dim())),
-    ];
-    Line::from(spans)
+        Span::styled(
+            format!("  {:02}:{:02}  ", remain / 60, remain % 60),
+            theme::muted(),
+        ),
+        Span::styled("pauses at 85%", theme::muted()),
+    ])
 }
 
 fn error_line(err: &str) -> Line<'static> {
     Line::from(vec![
-        Span::styled(" ⚠ ", theme::fg(theme::danger())),
-        Span::styled(format!("{err}"), theme::fg(theme::danger())),
+        Span::styled(" error ", theme::chip(theme::danger())),
+        Span::styled(format!("  {} {err}", theme::glyph::WARN), theme::fg(theme::danger())),
     ])
 }
 

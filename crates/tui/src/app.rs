@@ -99,6 +99,16 @@ pub struct App {
     pub polling_paused: bool,
     /// Palette filter text.
     pub palette_query: String,
+    /// Transcript scrollback offset in visual lines from the bottom.
+    ///
+    /// `0` means "follow": the newest output stays in view as it arrives.
+    pub scroll: u16,
+    /// Model the engine is configured with (shown in the app bar).
+    pub model: String,
+    /// Provider the engine is configured with (shown in the app bar).
+    pub provider: String,
+    /// Whether a turn is currently running in the engine.
+    pub busy: bool,
 }
 
 impl Default for App {
@@ -145,11 +155,17 @@ impl App {
             error: None,
             polling_paused: false,
             palette_query: String::new(),
+            scroll: 0,
+            model: String::new(),
+            provider: String::new(),
+            busy: false,
         }
     }
 
     /// Handles a protocol [`Event`], folding it into state.
     pub fn handle_event(&mut self, event: Event) {
+        // New output pulls the viewport back to the tail.
+        self.scroll = 0;
         match event {
             Event::TextDelta { text } => {
                 self.push_assistant_delta(&text);
@@ -345,6 +361,13 @@ impl App {
                 OpOutcome::None
             }
             Action::Submit => {
+                // One turn at a time: keep the draft instead of dropping it.
+                if self.busy {
+                    self.transcript.push(TranscriptLine::Note(
+                        "still working — esc cancels the current turn".to_string(),
+                    ));
+                    return OpOutcome::None;
+                }
                 let text = std::mem::take(&mut self.prompt);
                 if !text.trim().is_empty() {
                     self.transcript.push(TranscriptLine::User(text.clone()));
@@ -352,6 +375,22 @@ impl App {
                 } else {
                     OpOutcome::None
                 }
+            }
+            Action::ScrollUp => {
+                self.scroll = self.scroll.saturating_add(5);
+                OpOutcome::None
+            }
+            Action::ScrollDown => {
+                self.scroll = self.scroll.saturating_sub(5);
+                OpOutcome::None
+            }
+            Action::ScrollTop => {
+                self.scroll = u16::MAX;
+                OpOutcome::None
+            }
+            Action::ScrollEnd => {
+                self.scroll = 0;
+                OpOutcome::None
             }
             Action::None => OpOutcome::None,
         }

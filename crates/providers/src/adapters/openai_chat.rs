@@ -132,6 +132,12 @@ fn build_body(req: &ChatRequest, stream: bool) -> Value {
 
 fn wire_message(message: &Message) -> Value {
     let mut value = json!({ "role": role_str(message.role), "content": message.content });
+    if message.role == Role::Tool {
+        // Tool results must name the call they answer or the API rejects them.
+        if let Some(id) = &message.tool_call_id {
+            value["tool_call_id"] = json!(id);
+        }
+    }
     if let Some(calls) = &message.tool_calls {
         if !calls.is_empty() {
             value["tool_calls"] = json!(
@@ -197,6 +203,7 @@ fn parse_completion(value: &Value) -> Result<ChatResponse> {
         } else {
             Some(tool_calls)
         },
+        tool_call_id: None,
     };
 
     let finish_reason = choice
@@ -296,6 +303,18 @@ mod tests {
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][1]["content"], "hi");
         assert_eq!(body["tools"][0]["function"]["name"], "search");
+    }
+
+    #[test]
+    fn tool_results_carry_the_call_id() {
+        let req = ChatRequest::new("gpt-4o")
+            .with_message(Message::user("hi"))
+            .with_message(Message::tool("call_7", "file contents"));
+        let body = build_body(&req, false);
+        let wire = &body["messages"][1];
+        assert_eq!(wire["role"], "tool");
+        assert_eq!(wire["tool_call_id"], "call_7");
+        assert_eq!(wire["content"], "file contents");
     }
 
     #[test]

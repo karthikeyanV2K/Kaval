@@ -1,4 +1,7 @@
 //! Screen renderers, one submodule per screen from the README spec.
+//!
+//! Every screen composes the same primitives so modals, panels and section
+//! headings look alike: [`panel`], [`modal`], [`bar_line`] and [`hint_bar`].
 
 pub mod approval;
 pub mod context;
@@ -11,14 +14,186 @@ pub mod session_tree;
 pub mod statusline;
 pub mod swarm;
 
-use ratatui::text::Span;
-use ratatui::widgets::{Block, Borders};
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding};
+use ratatui::Frame;
 
+use crate::state::Mode;
 use crate::theme;
 
-/// Builds a bordered block with a title.
-pub(crate) fn titled_block(title: &str) -> Block<'static> {
+/// A rounded, padded panel with a title.
+pub fn panel(title: impl Into<String>, focused: bool) -> Block<'static> {
     Block::default()
         .borders(Borders::ALL)
-        .title(Span::styled(title.to_string(), theme::bold_fg(theme::accent())))
+        .border_type(BorderType::Rounded)
+        .border_style(theme::panel_border(focused))
+        .padding(Padding::horizontal(1))
+        .title(Span::styled(
+            format!(" {} ", title.into()),
+            theme::panel_title(focused),
+        ))
+}
+
+/// A section heading with optional right-hand metadata, e.g. `TASKS  1/3`.
+pub fn section(label: &str, meta: &str) -> Line<'static> {
+    let mut spans = vec![Span::styled(label.to_string(), theme::bold_fg(theme::accent()))];
+    if !meta.is_empty() {
+        spans.push(Span::styled(format!("  {meta}"), theme::muted()));
+    }
+    Line::from(spans)
+}
+
+/// A dim horizontal rule spanning `width` columns.
+///
+/// One column is left spare so the rule never touches a panel border, which
+/// reads as a rendering artifact.
+pub fn rule(width: u16) -> Line<'static> {
+    Line::from(Span::styled(
+        theme::rule(width.saturating_sub(1) as usize),
+        theme::fg(theme::border()),
+    ))
+}
+
+/// A row of key hints, each key bright and each label dim.
+pub fn hint_bar(hints: &[(&str, &str)]) -> Line<'static> {
+    let mut spans = Vec::with_capacity(hints.len() * 2);
+    for (i, (key, label)) in hints.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled("  ·  ", theme::fg(theme::border())));
+        }
+        spans.push(Span::styled((*key).to_string(), theme::key()));
+        spans.push(Span::styled(format!(" {label}"), theme::muted()));
+    }
+    Line::from(spans)
+}
+
+/// `1 task` / `3 tasks`.
+pub fn count(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
+}
+
+/// Chip color for an interaction mode.
+pub fn mode_color(mode: Mode) -> theme::Color {
+    match mode {
+        Mode::Plan => theme::accent(),
+        Mode::Edit => theme::warning(),
+        Mode::Auto => theme::success(),
+    }
+}
+
+/// The app bar shared by the main and swarm views: brand, mode chip and model
+/// on the left; context meter and spend on the right.
+pub fn app_bar(app: &crate::App, width: u16) -> Line<'static> {
+    // The live model the host is talking to wins; the cached catalogue is only
+    // a fallback for the picker's stale/absent data.
+    let model = if app.model.is_empty() {
+        app.models
+            .iter()
+            .find(|m| !m.stale)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| "no model".to_string())
+    } else {
+        app.model.clone()
+    };
+    let provider = if app.provider.is_empty() {
+        app.models
+            .iter()
+            .find(|m| !m.stale)
+            .map(|m| m.provider.clone())
+            .unwrap_or_else(|| "—".to_string())
+    } else {
+        app.provider.clone()
+    };
+
+    let mut left = vec![
+        Span::styled(
+            format!(" {} kaval ", theme::glyph::AGENT),
+            theme::chip(theme::accent()),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!(" {} ", app.mode.label().to_uppercase()),
+            theme::soft_chip(mode_color(app.mode)),
+        ),
+        Span::raw("  "),
+        Span::styled(model, theme::bold_fg(theme::text())),
+        Span::styled(format!("  {provider}"), theme::muted()),
+    ];
+    if app.busy {
+        left.push(Span::styled(
+            format!("  {} working", theme::spinner(app.tick)),
+            theme::fg(theme::warning()),
+        ));
+    }
+
+    let ctx_pct = (app.budget.token_frac() * 100.0).round() as u32;
+    let ctx_color = if ctx_pct >= 90 {
+        theme::danger()
+    } else if ctx_pct >= 70 {
+        theme::warning()
+    } else {
+        theme::success()
+    };
+    let right = vec![
+        Span::styled(
+            theme::meter(app.budget.token_frac(), 6),
+            theme::fg(ctx_color),
+        ),
+        Span::styled(format!(" ctx {}%  ", ctx_pct), theme::muted()),
+        Span::styled(app.budget.money(), theme::fg(theme::text())),
+        Span::raw(" "),
+    ];
+
+    bar_line(left, right, width)
+}
+
+/// Joins a left and a right group of spans, padding the gap so the right
+/// group hugs the edge. Overflowing content is clipped by the widget.
+pub fn bar_line(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: u16) -> Line<'static> {
+    let left_w: usize = left.iter().map(|s| s.width()).sum();
+    let right_w: usize = right.iter().map(|s| s.width()).sum();
+    let mut spans = left;
+    let gap = (width as usize).saturating_sub(left_w + right_w);
+    if gap > 0 {
+        spans.push(Span::raw(" ".repeat(gap)));
+    }
+    spans.extend(right);
+    Line::from(spans)
+}
+
+/// Dims the page and draws a titled modal, returning its content area.
+pub fn modal(
+    frame: &mut Frame,
+    area: Rect,
+    percent_x: u16,
+    percent_y: u16,
+    title: impl Into<String>,
+) -> Rect {
+    // Wash the screen behind the dialog so it recedes without disappearing.
+    canvas(frame, area);
+    let popup = crate::layout::centered(area, percent_x, percent_y);
+    frame.render_widget(Clear, popup);
+    let block = panel(title, true);
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    inner
+}
+
+/// Paints the page background across `area`.
+pub fn canvas(frame: &mut Frame, area: Rect) {
+    fill(frame, area, theme::canvas());
+}
+
+/// Fills `area` with `style` (used for header/table bars).
+pub fn fill(frame: &mut Frame, area: Rect, style: Style) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    frame.render_widget(Block::default().style(style), area);
 }

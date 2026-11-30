@@ -92,6 +92,17 @@ fn submit_prompt_emits_send_user_message() {
 }
 
 #[test]
+fn submit_while_busy_keeps_the_draft() {
+    let mut app = App::new();
+    app.busy = true;
+    app.handle_action(keymap::Action::Char('h'));
+    app.handle_action(keymap::Action::Char('i'));
+    let outcome = app.handle_action(keymap::Action::Submit);
+    assert!(matches!(outcome, OpOutcome::None));
+    assert_eq!(app.prompt, "hi");
+}
+
+#[test]
 fn handle_op_send_user_message_records_transcript() {
     let mut app = App::new();
     let outcome = app.handle_op(Op::SendUserMessage { text: "hello".into() });

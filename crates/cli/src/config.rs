@@ -17,6 +17,16 @@ pub enum ProviderConfig {
 }
 
 impl ProviderConfig {
+    /// Short label used in the UI and in log lines.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenAiChat => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::Mock => "mock",
+        }
+    }
+
     /// Parse provider from string.
     pub fn from_str(s: &str) -> Result<Self> {
         match s.to_lowercase().as_str() {

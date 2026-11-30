@@ -95,8 +95,21 @@ impl Provider for Gemini {
 
 fn build_body(req: &ChatRequest) -> Value {
     let (system, messages) = split_system(req);
+    // Gemini matches a `functionResponse` to its `functionCall` by name, so
+    // resolve call ids back to tool names before encoding tool results.
+    let mut names: Vec<(&str, &str)> = Vec::new();
+    for message in messages {
+        if let Some(calls) = &message.tool_calls {
+            for call in calls {
+                names.push((call.id.as_str(), call.name.as_str()));
+            }
+        }
+    }
     let mut body = json!({
-        "contents": messages.iter().map(wire_message).collect::<Vec<_>>(),
+        "contents": messages
+            .iter()
+            .map(|m| wire_message(m, &names))
+            .collect::<Vec<_>>(),
     });
     if let Some(system) = system {
         body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
@@ -118,7 +131,24 @@ fn build_body(req: &ChatRequest) -> Value {
     body
 }
 
-fn wire_message(message: &Message) -> Value {
+fn wire_message(message: &Message, names: &[(&str, &str)]) -> Value {
+    if message.role == Role::Tool {
+        let name = message
+            .tool_call_id
+            .as_deref()
+            .and_then(|id| names.iter().find(|(call_id, _)| *call_id == id))
+            .map(|(_, name)| *name)
+            .unwrap_or_default();
+        return json!({
+            "role": "user",
+            "parts": [{
+                "functionResponse": {
+                    "name": name,
+                    "response": { "result": message.content },
+                }
+            }]
+        });
+    }
     let role = match message.role {
         Role::Assistant => "model",
         _ => "user",
@@ -185,6 +215,7 @@ fn parse_response(value: &Value) -> Result<ChatResponse> {
         } else {
             Some(tool_calls)
         },
+        tool_call_id: None,
     };
     let finish_reason = candidate
         .get("finishReason")

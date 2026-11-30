@@ -1,18 +1,29 @@
-//! Main screen: header, transcript, dock, prompt, footer (README section 1, 2).
+//! Main screen: app bar, transcript, monitor dock, input box, statusline.
+//!
+//! The transcript is wrapped up front (see [`crate::wrap`]) so the viewport can
+//! follow streaming output, scroll by page, and show a scrollbar — a paragraph
+//! with built-in wrapping cannot do any of those.
 
 use ratatui::layout::Rect;
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{
+    Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+};
 use ratatui::Frame;
 
 use crate::layout;
-use crate::state::{DockState, TodoState, TranscriptLine};
+use crate::screens::{self, canvas, fill, hint_bar, panel, rule, section};
 use crate::screens::statusline;
+use crate::state::{DockState, TodoState, TranscriptLine};
 use crate::theme::{self, glyph};
+use crate::wrap;
+use crate::App;
 
 /// Renders the main (single-agent) screen.
-pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
+pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     let bands = layout::main_bands(area, app.dock);
+    canvas(frame, area);
     render_header(app, frame, bands.header);
     render_transcript(app, frame, bands.transcript);
     if bands.dock.height > 0 {
@@ -22,212 +33,395 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
     statusline::render(app, frame, bands.footer);
 }
 
-fn render_header(app: &crate::App, frame: &mut Frame, area: Rect) {
+// ---------------------------------------------------------------------------
+// App bar
+// ---------------------------------------------------------------------------
+
+fn render_header(app: &App, frame: &mut Frame, area: Rect) {
     if area.height == 0 {
         return;
     }
-    let model = app
-        .models
-        .iter()
-        .find(|m| !m.stale)
-        .map(|m| format!("{} ({})", m.name, m.provider))
-        .unwrap_or_else(|| "no model".to_string());
-    let ctx_pct = (app.budget.token_frac() * 100.0).round() as u32;
-    let left = format!("{} kaval - ~/proj - main - {} ", glyph::AGENT, model);
-    let right = format!(" ctx {}%   {} ", ctx_pct, app.budget.money());
-    let spans = vec![
-        Span::styled(left, theme::bold_fg(theme::accent())),
-        Span::styled(right, theme::fg(theme::dim())),
-    ];
-    let p = Paragraph::new(Line::from(spans));
-    frame.render_widget(p, area);
+    fill(frame, area, theme::bar());
+    frame.render_widget(
+        Paragraph::new(screens::app_bar(app, area.width)).style(theme::bar()),
+        area,
+    );
 }
 
-fn render_transcript(app: &crate::App, frame: &mut Frame, area: Rect) {
-    if area.height == 0 {
+// ---------------------------------------------------------------------------
+// Transcript
+// ---------------------------------------------------------------------------
+
+fn render_transcript(app: &App, frame: &mut Frame, area: Rect) {
+    if area.height == 0 || area.width == 0 {
         return;
     }
-    let mut lines: Vec<Line> = Vec::new();
+    if app.transcript.is_empty() {
+        render_welcome(frame, area);
+        return;
+    }
+
+    // One column is reserved for the scrollbar gutter.
+    let width = area.width.saturating_sub(1).max(8) as usize;
+    let lines = transcript_lines(app, width);
+    let total = lines.len();
+    let height = area.height as usize;
+    let max_start = total.saturating_sub(height);
+    let start = max_start.saturating_sub(app.scroll as usize);
+
+    let visible: Vec<Line<'static>> = lines.into_iter().skip(start).take(height).collect();
+    frame.render_widget(Paragraph::new(visible), area);
+
+    if total > height {
+        let mut state = ScrollbarState::new(total).position(start);
+        let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .track_style(theme::fg(theme::border()))
+            .thumb_symbol("┃")
+            .thumb_style(theme::fg(theme::accent()));
+        frame.render_stateful_widget(bar, area, &mut state);
+    }
+}
+
+fn render_welcome(frame: &mut Frame, area: Rect) {
+    let popup = layout::centered(area, 70, 40);
+    let lines = vec![
+        Line::from(Span::styled(
+            format!("{} Kaval", glyph::AGENT),
+            theme::bold_fg(theme::accent()),
+        )),
+        Line::from(Span::styled(
+            "Agentic coding in plan, edit, or auto mode.",
+            theme::body(),
+        )),
+        Line::from(""),
+        hint_bar(&[
+            ("enter", "send"),
+            ("shift+tab", "mode"),
+            ("alt+t", "dock"),
+            ("ctrl+k", "commands"),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), popup);
+}
+
+/// Flattens the transcript into wrapped, styled visual lines.
+fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line<'static>> = Vec::new();
     for entry in &app.transcript {
         match entry {
-            TranscriptLine::User(text) => lines.push(Line::from(vec![
-                Span::styled(format!("{} you  ", glyph::YOU), theme::bold_fg(theme::accent())),
-                Span::raw(text.clone()),
-            ])),
-            TranscriptLine::Assistant(text) => lines.push(Line::from(vec![
-                Span::styled(format!("{} kaval  ", glyph::AGENT), theme::bold_fg(theme::accent())),
-                Span::raw(text.clone()),
-            ])),
-            TranscriptLine::Plan(text) => lines.push(Line::from(vec![
-                Span::styled(format!("{} kaval  Plan: ", glyph::PLAN), theme::fg(theme::warning())),
-                Span::raw(text.clone()),
-            ])),
-            TranscriptLine::ToolDone { name, detail } => lines.push(Line::from(vec![
-                Span::styled(format!("  {} {}  ", glyph::DONE, name), theme::fg(theme::success())),
-                Span::styled(detail.clone(), theme::fg(theme::dim())),
-            ])),
-            TranscriptLine::ToolRunning { name, detail } => lines.push(Line::from(vec![
-                Span::styled(format!("  {} {}  ", theme::spinner(app.tick), name), theme::fg(theme::accent())),
-                Span::styled(detail.clone(), theme::fg(theme::dim())),
-            ])),
-            TranscriptLine::Note(text) => lines.push(Line::from(Span::styled(
-                format!("  {text}"),
-                theme::fg(theme::dim()),
-            ))),
+            TranscriptLine::User(text) => {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!(" {} you ", glyph::YOU),
+                        theme::soft_chip(theme::accent()),
+                    ),
+                ]));
+                push_body(&mut lines, text, width, theme::body());
+                lines.push(Line::from(""));
+            }
+            TranscriptLine::Assistant(text) => {
+                lines.push(Line::from(Span::styled(
+                    format!("{} kaval", glyph::AGENT),
+                    theme::bold_fg(theme::accent()),
+                )));
+                push_body(&mut lines, text, width, theme::body());
+                lines.push(Line::from(""));
+            }
+            TranscriptLine::Plan(text) => {
+                lines.push(Line::from(Span::styled(
+                    format!("{} plan", glyph::PLAN),
+                    theme::bold_fg(theme::warning()),
+                )));
+                push_body(&mut lines, text, width, theme::fg(theme::text()));
+                lines.push(Line::from(""));
+            }
+            TranscriptLine::ToolRunning { name, detail } => {
+                let head = format!("  {} {name}", theme::spinner(app.tick));
+                let used = head.chars().count() + 2;
+                lines.push(Line::from(vec![
+                    Span::styled(head, theme::fg(theme::accent())),
+                    Span::styled(
+                        format!("  {}", wrap::one_line(detail, width.saturating_sub(used))),
+                        theme::muted(),
+                    ),
+                ]));
+            }
+            TranscriptLine::ToolDone { name, detail } => {
+                let failed = detail.starts_with("Error:") || detail.contains("\n\nError:");
+                let (mark, color) = if failed {
+                    (glyph::FAIL, theme::danger())
+                } else {
+                    (glyph::DONE, theme::success())
+                };
+                let head = format!("  {mark} {name}");
+                let used = head.chars().count() + 2;
+                lines.push(Line::from(vec![
+                    Span::styled(head, theme::fg(color)),
+                    Span::styled(
+                        format!("  {}", wrap::one_line(detail, width.saturating_sub(used))),
+                        theme::muted(),
+                    ),
+                ]));
+            }
+            TranscriptLine::Note(text) => {
+                lines.push(Line::from(Span::styled(
+                    format!("  {} {text}", glyph::BULLET),
+                    theme::muted(),
+                )));
+            }
         }
     }
-    if lines.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "  (transcript empty)",
-            theme::fg(theme::dim()),
-        )));
-    }
-    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
-    frame.render_widget(p, area);
+    lines
 }
 
-fn render_dock(app: &crate::App, frame: &mut Frame, area: Rect) {
+/// Pushes a message body, wrapped and indented under its heading.
+fn push_body(lines: &mut Vec<Line<'static>>, text: &str, width: usize, style: Style) {
+    let indent = 2usize;
+    let body_width = width.saturating_sub(indent).max(4);
+    for chunk in wrap::wrap(text, body_width) {
+        lines.push(Line::from(vec![
+            Span::raw(" ".repeat(indent)),
+            Span::styled(chunk, style),
+        ]));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dock
+// ---------------------------------------------------------------------------
+
+fn render_dock(app: &App, frame: &mut Frame, area: Rect) {
     match app.dock {
         DockState::Compact => render_compact_dock(app, frame, area),
         _ => render_expanded_dock(app, frame, area),
     }
 }
 
-fn render_compact_dock(app: &crate::App, frame: &mut Frame, area: Rect) {
+fn render_compact_dock(app: &App, frame: &mut Frame, area: Rect) {
+    if area.height == 0 {
+        return;
+    }
     let timeline = timeline_bar(app.done_todos(), app.todos.len());
     let job = app
         .jobs
         .iter()
         .find(|j| matches!(j.state, kaval_protocol::JobState::Running));
     let job_str = job
-        .map(|j| format!("{} {}  pid {}  {:02}:{:02}", theme::spinner(app.tick), j.command, j.pid, j.age_secs / 60, j.age_secs % 60))
+        .map(|j| format!("{} {}  pid {}", theme::spinner(app.tick), j.command, j.pid))
         .unwrap_or_else(|| "no jobs".to_string());
-    let row1 = Line::from(vec![
-        Span::styled(timeline, theme::fg(theme::accent())),
-        Span::raw("  "),
-        Span::styled(job_str, theme::fg(theme::dim())),
-    ]);
-    let row2 = Line::from(Span::styled("poll #7  Alt+T", theme::fg(theme::dim())));
-    let p = Paragraph::new(vec![row1, row2]);
-    frame.render_widget(p, area);
+    let poll = match job {
+        Some(j) => format!(
+            "poll #7  {:02}:{:02}  running",
+            j.age_secs / 60,
+            j.age_secs % 60
+        ),
+        None => "poll  idle".to_string(),
+    };
+
+    let row1 = screens::bar_line(
+        vec![
+            Span::styled(timeline, theme::fg(theme::accent())),
+            Span::raw("  "),
+            Span::styled(job_str, theme::muted()),
+        ],
+        vec![Span::styled("Alt+T expand ", theme::key())],
+        area.width,
+    );
+    let row2 = screens::bar_line(
+        vec![Span::styled(poll, theme::muted())],
+        vec![Span::styled("alt+j jobs ", theme::key())],
+        area.width,
+    );
+    frame.render_widget(Paragraph::new(vec![row1, row2]), area);
 }
 
-fn render_expanded_dock(app: &crate::App, frame: &mut Frame, area: Rect) {
-    let tasks_h = if app.todos.is_empty() { 0 } else { (app.todos.len() as u16 + 1).min(6) };
-    let activity_h = if app.transcript.is_empty() { 0 } else { 3 };
-    let jobs_h = if app.jobs.is_empty() { 0 } else { (app.jobs.len() as u16 + 1).min(5) };
-    let poll_h = if app.running_jobs() > 0 { 1 } else { 0 };
-
-    let heights = [tasks_h, activity_h, jobs_h, poll_h];
-    let rects = layout::dock_sections(area, heights);
-
-    if tasks_h > 0 {
-        render_tasks(app, frame, rects[0]);
-    }
-    if activity_h > 0 {
-        render_activity(app, frame, rects[1]);
-    }
-    if jobs_h > 0 {
-        render_jobs_section(app, frame, rects[2]);
-    }
-    if poll_h > 0 {
-        render_poll(app, frame, rects[3]);
-    }
-}
-
-fn render_tasks(app: &crate::App, frame: &mut Frame, area: Rect) {
-    if area.height == 0 {
+fn render_expanded_dock(app: &App, frame: &mut Frame, area: Rect) {
+    let meta = format!(
+        "{} · {}",
+        screens::count(app.todos.len(), "task"),
+        screens::count(app.jobs.len(), "job")
+    );
+    let block = panel(format!("monitor  {meta}"), false);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 {
         return;
     }
-    let mut lines = vec![Line::from(vec![
-        Span::styled("TASKS", theme::bold_fg(theme::accent())),
-        Span::raw(format!(" {}/{}", app.done_todos(), app.todos.len())),
-    ])];
-    for t in &app.todos {
-        let style = match t.state {
-            TodoState::Done => theme::fg(theme::success()),
-            TodoState::Active => theme::fg(theme::warning()),
-            TodoState::Pending => theme::fg(theme::dim()),
-        };
-        lines.push(Line::from(Span::styled(t.render_line(), style)));
-    }
-    frame.render_widget(Paragraph::new(lines), area);
-}
+    let body_width = inner.width;
+    let mut lines: Vec<Line<'static>> = Vec::new();
 
-fn render_activity(app: &crate::App, frame: &mut Frame, area: Rect) {
-    if area.height == 0 {
-        return;
+    if app.todos.is_empty() {
+        lines.push(section("TASKS", "none yet"));
+    } else {
+        lines.push(section(
+            "TASKS",
+            &format!("{}/{}", app.done_todos(), app.todos.len()),
+        ));
+        for todo in &app.todos {
+            let (mark, color) = match todo.state {
+                TodoState::Done => (glyph::DONE, theme::success()),
+                TodoState::Active => (glyph::POINTER, theme::warning()),
+                TodoState::Pending => (glyph::WAIT, theme::dim()),
+            };
+            let used = 4;
+            let text = wrap::truncate(&todo.text, (body_width as usize).saturating_sub(used));
+            let note = todo
+                .note
+                .as_ref()
+                .map(|n| format!("   {n}"))
+                .unwrap_or_default();
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {mark} "), theme::fg(color)),
+                Span::styled(
+                    text,
+                    if todo.state == TodoState::Done {
+                        theme::muted()
+                    } else {
+                        theme::body()
+                    },
+                ),
+                Span::styled(note, theme::muted()),
+            ]));
+        }
     }
-    let mut lines = vec![Line::from(Span::styled("ACTIVITY", theme::bold_fg(theme::accent())))];
-    for entry in app.transcript.iter().rev().take(2).rev() {
-        let text = match entry {
-            TranscriptLine::ToolDone { name, detail } => format!("✓ {name}  {detail}"),
-            TranscriptLine::ToolRunning { name, detail } => format!("{} {name}  {detail}", theme::spinner(app.tick)),
-            TranscriptLine::User(t) => format!("❯ you  {t}"),
-            TranscriptLine::Assistant(t) => format!("◆ kaval  {t}"),
-            TranscriptLine::Plan(t) => format!("◇ plan  {t}"),
-            TranscriptLine::Note(t) => format!("  {t}"),
-        };
-        lines.push(Line::from(Span::styled(text, theme::fg(theme::dim()))));
-    }
-    frame.render_widget(Paragraph::new(lines), area);
-}
 
-fn render_jobs_section(app: &crate::App, frame: &mut Frame, area: Rect) {
-    if area.height == 0 {
-        return;
+    if !app.transcript.is_empty() {
+        if !lines.is_empty() {
+            lines.push(rule(body_width));
+        }
+        lines.push(section("ACTIVITY", "recent"));
+        for entry in app.transcript.iter().rev().take(3).rev() {
+            let (mark, color, text) = match entry {
+                TranscriptLine::ToolDone { name, detail } => {
+                    (glyph::DONE, theme::success(), format!("{name}  {detail}"))
+                }
+                TranscriptLine::ToolRunning { name, detail } => (
+                    theme::spinner(app.tick),
+                    theme::accent(),
+                    format!("{name}  {detail}"),
+                ),
+                TranscriptLine::User(t) => (glyph::YOU, theme::accent(), t.clone()),
+                TranscriptLine::Assistant(t) => (glyph::AGENT, theme::accent(), t.clone()),
+                TranscriptLine::Plan(t) => (glyph::PLAN, theme::warning(), t.clone()),
+                TranscriptLine::Note(t) => (glyph::BULLET, theme::dim(), t.clone()),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {mark} "), theme::fg(color)),
+                Span::styled(
+                    wrap::one_line(&text, (body_width as usize).saturating_sub(4)),
+                    theme::muted(),
+                ),
+            ]));
+        }
     }
-    let mut lines = vec![Line::from(Span::styled("JOBS", theme::bold_fg(theme::accent())))];
-    for j in &app.jobs {
+
+    if !app.jobs.is_empty() {
+        if !lines.is_empty() {
+            lines.push(rule(body_width));
+        }
+        lines.push(section(
+            "JOBS",
+            &format!("{} running", screens::count(app.running_jobs(), "job")),
+        ));
+        for job in &app.jobs {
+            let color = match job.state {
+                kaval_protocol::JobState::Running => theme::accent(),
+                kaval_protocol::JobState::Completed { .. } => theme::success(),
+                kaval_protocol::JobState::Failed { .. } => theme::danger(),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {} ", theme::spinner(app.tick)), theme::fg(color)),
+                Span::styled(
+                    wrap::truncate(&job.command, (body_width as usize).saturating_sub(24)),
+                    theme::body(),
+                ),
+                Span::styled(format!("  {}", job.state_label()), theme::fg(color)),
+                Span::styled(
+                    format!("  {:02}:{:02}", job.age_secs / 60, job.age_secs % 60),
+                    theme::muted(),
+                ),
+            ]));
+        }
+    }
+
+    if let Some(job) = app
+        .jobs
+        .iter()
+        .find(|j| matches!(j.state, kaval_protocol::JobState::Running))
+    {
+        if !lines.is_empty() {
+            lines.push(rule(body_width));
+        }
         lines.push(Line::from(vec![
-            Span::styled(format!("{} {} ", theme::spinner(app.tick), j.pid), theme::fg(theme::accent())),
-            Span::raw(format!("{}  {}  ", j.command, j.state_label())),
+            Span::styled("POLL", theme::bold_fg(theme::accent())),
             Span::styled(
-                format!("{:02}:{:02}", j.age_secs / 60, j.age_secs % 60),
-                theme::fg(theme::dim()),
+                format!(
+                    "  #7  {:02}:{:02}  pid {} running",
+                    job.age_secs / 60,
+                    job.age_secs % 60,
+                    job.pid
+                ),
+                theme::muted(),
             ),
         ]));
     }
-    frame.render_widget(Paragraph::new(lines), area);
-}
 
-fn render_poll(app: &crate::App, frame: &mut Frame, area: Rect) {
-    if area.height == 0 {
-        return;
-    }
-    let running = app.jobs.iter().find(|j| matches!(j.state, kaval_protocol::JobState::Running));
-    let text = running
-        .map(|j| format!("POLL  #7  01:12:18 poll pid {} running", j.pid))
-        .unwrap_or_else(|| "POLL  idle".to_string());
-    frame.render_widget(Paragraph::new(Line::from(Span::styled(text, theme::fg(theme::dim())))), area);
-}
-
-fn render_prompt(app: &crate::App, frame: &mut Frame, area: Rect) {
-    if area.height == 0 {
-        return;
-    }
-    let text = format!("{} {}", glyph::PROMPT, app.prompt);
-    let style = if app.focus == crate::Focus::Prompt {
-        theme::fg(theme::accent())
-    } else {
-        theme::fg(theme::dim())
-    };
-    frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), area);
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn timeline_bar(done: usize, total: usize) -> String {
-    let filled = if total == 0 {
-        0
+    let frac = if total == 0 {
+        0.0
     } else {
-        ((done * 5) / total).min(5)
+        done as f64 / total as f64
     };
-    let mut s = String::from("●─");
-    for i in 0..5 {
-        s.push_str(if i < filled { "●" } else { "○" });
-        if i < 4 {
-            s.push('─');
-        }
+    format!("{} {done}/{total}", theme::meter(frac, 5))
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+
+pub(crate) fn render_prompt(app: &App, frame: &mut Frame, area: Rect) {
+    if area.height == 0 {
+        return;
     }
-    s.push_str(&format!(" {}/{}", done, total));
-    s
+    let focused = app.focus == crate::Focus::Prompt;
+    let title = if app.busy {
+        format!("input  {} working", theme::spinner(app.tick))
+    } else {
+        "input".to_string()
+    };
+    let block = panel(title, focused);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let line = if app.prompt.is_empty() {
+        Line::from(vec![
+            Span::styled(
+                format!("{} ", glyph::PROMPT),
+                theme::bold_fg(theme::accent()),
+            ),
+            Span::styled(
+                "Ask kaval to build, fix, or explain — enter to send",
+                theme::muted(),
+            ),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(
+                format!("{} ", glyph::PROMPT),
+                theme::bold_fg(theme::accent()),
+            ),
+            Span::styled(app.prompt.clone(), theme::body()),
+            Span::styled("▏", theme::fg(theme::accent())),
+        ])
+    };
+    frame.render_widget(Paragraph::new(line), inner);
 }

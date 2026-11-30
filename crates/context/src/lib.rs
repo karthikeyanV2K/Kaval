@@ -158,7 +158,7 @@ impl Inspector {
 
     /// Evict `id` from the context. Fails if unknown or pinned.
     pub fn evict(&mut self, id: ItemId) -> Result<ContextItem> {
-        if self.items.get(&id).map_or(false, |i| i.pinned) {
+        if self.items.get(&id).is_some_and(|i| i.pinned) {
             return Err(ContextError::ItemPinned(id));
         }
         let item = match self.items.remove(&id) {
@@ -317,11 +317,10 @@ impl Budget {
 
     /// Percent of the limit used, saturated at 100.
     pub fn pct_used(&self) -> u8 {
-        if self.limit == 0 {
-            100
-        } else {
-            (self.used * 100 / self.limit).min(100) as u8
-        }
+        self.used
+            .checked_mul(100)
+            .and_then(|v| v.checked_div(self.limit))
+            .map_or(100, |v| v.min(100) as u8)
     }
 }
 

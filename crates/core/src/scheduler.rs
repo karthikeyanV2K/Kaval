@@ -116,6 +116,12 @@ impl ToolCx {
     }
 }
 
+impl Default for ToolCx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Tool output. Errors are carried as text so one failure does not abort a turn.
 #[derive(Debug, Clone)]
 pub struct ToolOut {

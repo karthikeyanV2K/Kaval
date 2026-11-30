@@ -149,10 +149,7 @@ impl Vault {
     /// keyring errored (both cases fall through to the file backend).
     fn keyring_get(&self, provider: &str) -> Option<String> {
         let entry = keyring::Entry::new(SERVICE, provider).ok()?;
-        match entry.get_password() {
-            Ok(secret) => Some(secret),
-            Err(_) => None,
-        }
+        entry.get_password().ok()
     }
 
     fn keyring_delete(&self, provider: &str) -> Result<()> {

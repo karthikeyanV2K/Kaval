@@ -16,20 +16,15 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 /// How much freedom a sandboxed command has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SandboxMode {
     /// No writes anywhere; reads are unrestricted.
     ReadOnly,
     /// Writes are confined to the workspace root.
+    #[default]
     WorkspaceWrite,
     /// No confinement at all.
     FullAccess,
-}
-
-impl Default for SandboxMode {
-    fn default() -> Self {
-        SandboxMode::WorkspaceWrite
-    }
 }
 
 /// Errors produced by sandbox setup and path checks.

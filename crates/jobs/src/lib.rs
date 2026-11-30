@@ -252,13 +252,11 @@ impl JobManager {
             };
 
             let mut killed = false;
-            let status: Option<std::io::Result<std::process::ExitStatus>> = loop {
-                tokio::select! {
-                    res = child.wait() => break Some(res),
-                    _ = kill_rx.recv() => {
-                        killed = true;
-                        break None;
-                    }
+            let status: Option<std::io::Result<std::process::ExitStatus>> = tokio::select! {
+                res = child.wait() => Some(res),
+                _ = kill_rx.recv() => {
+                    killed = true;
+                    None
                 }
             };
 

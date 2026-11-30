@@ -867,7 +867,7 @@ Think step by step. Be concise and precise."#.to_string()
 
 /// Estimate token count for a string (rough approximation: 1 token ~= 4 chars).
 fn estimate_tokens(text: &str) -> usize {
-    (text.len() + 3) / 4
+    text.len().div_ceil(4)
 }
 
 /// Rough cost estimate in USD for `tokens` billed tokens.

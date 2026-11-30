@@ -22,19 +22,28 @@ a dumb client that only consumes events and never calls the core synchronously.
 
 ```
 crates/
-  protocol/   Op + Event types (serde), versioned
-  core/       tokio: agent loop, tools, sessions, providers, scheduler
-  providers/  wire adapters (OpenAI Chat/Responses, Anthropic, Gemini, ...)
-  tools/      Tool trait + builtins (shell, edit, grep, ...)
-  sandbox/    Landlock+seccomp / Seatbelt / restricted token
-  tui/        Ratatui frontend
-  headless/   non-interactive runner
-  server/     JSON-RPC 2.0 / ACP for IDEs
-  mock-llm/   test double for the provider API
+  protocol/    Op + Event types (serde), versioned
+  core/        cancellation, approvals, parallel scheduler, shared types
+  cli/         entry point: engine task (engine.rs), agent loop, config
+  providers/   wire adapters (OpenAI Chat/Responses, Anthropic, Gemini, ...)
+  tools/       Tool trait + builtins (shell, edit, grep, ...)
+  sandbox/     Landlock+seccomp / Seatbelt / restricted token
+  jobs/        background job registry and completion events
+  tui/         Ratatui frontend
+  acp/         JSON-RPC 2.0 / Agent Client Protocol for IDEs
+  mcp/         Model Context Protocol client
+  subagents/   child-agent spawning and supervision
+  session/     session persistence
+  context/     context budget tracking and eviction
+  vault/       encrypted credential store (keyring + file fallback)
+  hooks/       lifecycle hook dispatch
+  worktrees/   git worktree creation and ownership
+  mock-llm/    test double for the provider API
 ```
 
 Layering rule: `protocol` depends on nothing; `core` depends on `protocol`;
-frontends depend on `protocol` only. No frontend imports `core`.
+frontends depend on `protocol` only. No frontend imports `core`. The engine
+task itself lives in `cli/src/engine.rs` and is driven by `cli/src/agent_loop.rs`.
 
 ---
 

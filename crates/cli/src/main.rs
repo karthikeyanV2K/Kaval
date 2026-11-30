@@ -10,7 +10,6 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
-use dirs;
 use kaval_context::{Budget, ContextKind, Inspector};
 use kaval_hooks::HookEngine;
 use kaval_jobs::JobManager;
@@ -520,7 +519,7 @@ Think step by step. Be concise and precise."#.to_string()
 
 /// Estimate token count for a string (rough approximation: 1 token ~= 4 chars).
 fn estimate_tokens(text: &str) -> usize {
-    (text.len() + 3) / 4
+    text.len().div_ceil(4)
 }
 
 /// Max bytes of job output handed back to the model.
@@ -631,6 +630,192 @@ async fn run_headless(
         resume_on_jobs(&mut agent_loop, &jobs, &mut job_rx).await?;
     }
     Ok(())
+}
+
+/// Keeps only writable-path entries that are safe and usable.
+///
+/// Landlock cannot grant a path that does not exist, and a grant of `/` would
+/// switch the write confinement off, so both are dropped with a warning.
+fn sanitize_writable_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .filter_map(|p| {
+            if p.parent().is_none() {
+                tracing::warn!("ignoring writable path {}: refusing to open the whole filesystem", p.display());
+                return None;
+            }
+            match p.canonicalize() {
+                Ok(c) if c.parent().is_some() => Some(c),
+                Ok(_) => {
+                    tracing::warn!("ignoring writable path {}: resolves to the filesystem root", p.display());
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("ignoring writable path {}: {e}", p.display());
+                    None
+                }
+            }
+        })
+        .collect()
+}
+
+/// Maps a discovered model to the protocol's picker row.
+fn model_summary(m: kaval_providers::ModelInfo) -> kaval_protocol::ModelSummary {
+    use kaval_providers::PriceTier;
+    kaval_protocol::ModelSummary {
+        id: m.id,
+        provider: m.provider,
+        context_window: m.context_window,
+        tools: m.capabilities.tools,
+        parallel: m.capabilities.parallel_tool_calls,
+        vision: m.capabilities.vision,
+        reasoning: m.capabilities.reasoning,
+        cost: match m.price_tier {
+            PriceTier::Free => "free",
+            PriceTier::Low => "$",
+            PriceTier::Medium => "$$",
+            PriceTier::High => "$$$",
+        }
+        .to_string(),
+    }
+}
+
+/// Run with TUI. The engine runs on its own task; the UI only exchanges
+/// `Op`/`Event` messages with it and never awaits a turn.
+async fn run_tui(
+    agent_loop: AgentLoop,
+    provider: ProviderConfig,
+    model: String,
+    initial_prompt: Option<String>,
+    jobs: Arc<JobManager>,
+    job_rx: tokio::sync::broadcast::Receiver<kaval_jobs::CompletionEvent>,
+) -> anyhow::Result<()> {
+    // Build the swarm grid panes from the engine's live agent roster before the
+    // engine takes ownership of the loop.
+    let roster = agent_loop.roster();
+    let (engine, engine_task) = engine::spawn(agent_loop, jobs, job_rx);
+    let mut events_rx = engine.subscribe();
+
+    // Announce the provider catalogue (with per-provider key status) once at
+    // startup so the connect overlay can render configured providers at once.
+    if let Ok(vault) = kaval_vault::Vault::open() {
+        let _ = engine.events.send(kaval_protocol::Event::Providers {
+            providers: engine::provider_catalogue(&vault),
+        });
+    }
+
+    // Fill the model picker without blocking startup: discovery runs on its
+    // own task and falls back to the bundled list (marked stale) on failure.
+    {
+        let tx = engine.events.clone();
+        let provider_name = provider.label().to_string();
+        tokio::spawn(async move {
+            let (infos, fresh) = match provider.model_kind() {
+                Some(kind) => kaval_providers::ModelLister::new().list(kind).await,
+                None => (Vec::new(), true),
+            };
+            let mut models: Vec<kaval_protocol::ModelSummary> =
+                infos.into_iter().map(model_summary).collect();
+            // Always offer the configured model, even if discovery missed it.
+            if !models.iter().any(|m| m.id == model) {
+                models.insert(0, kaval_protocol::ModelSummary {
+                    id: model,
+                    provider: provider_name,
+                    context_window: None,
+                    tools: true,
+                    parallel: true,
+                    vision: false,
+                    reasoning: false,
+                    cost: "?".to_string(),
+                });
+            }
+            let _ = tx.send(kaval_protocol::Event::Models { models, stale: !fresh });
+        });
+    }
+
+    enable_raw_mode()?;
+    let mut stdout = std::io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
+    let mut app = App::new();
+    app.provider = provider.label().to_string();
+    app.set_swarm_roster(&roster);
+
+    if let Some(prompt) = initial_prompt {
+        app.transcript.push(kaval_tui::state::TranscriptLine::User(prompt.clone()));
+        let _ = engine.ops.send(Op::SendUserMessage { text: prompt }).await;
+    }
+
+    let mut last_tick = Instant::now();
+    let mut last_clock = Instant::now();
+    'ui: loop {
+        // Drain engine events without blocking.
+        loop {
+            match events_rx.try_recv() {
+                Ok(ev) => app.handle_event(ev),
+                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+
+        if event::poll(std::time::Duration::from_millis(10))? {
+            let ev = event::read()?;
+            if let CrosstermEvent::Mouse(m) = &ev {
+                use crossterm::event::MouseEventKind;
+                match m.kind {
+                    MouseEventKind::ScrollUp => app.scroll = app.scroll.saturating_add(3),
+                    MouseEventKind::ScrollDown => app.scroll = app.scroll.saturating_sub(3),
+                    _ => {}
+                }
+            }
+            if let CrosstermEvent::Key(key) = ev {
+                if matches!(key.code, crossterm::event::KeyCode::Char('c') | crossterm::event::KeyCode::Char('q')
+                    if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL))
+                {
+                    let _ = engine.ops.try_send(Op::Cancel);
+                    break 'ui;
+                }
+                if let OpOutcome::Send(op) = app.handle_key(key) {
+                    if let Op::Approve { id, allow } = &op {
+                        info!("Approval: {} -> {}", id, allow);
+                    }
+                    let _ = engine.ops.try_send(op);
+                }
+            }
+        }
+
+        if last_tick.elapsed() >= std::time::Duration::from_millis(33) {
+            app.tick();
+            last_tick = Instant::now();
+        }
+        if last_clock.elapsed() >= std::time::Duration::from_secs(1) {
+            app.clock_tick();
+            last_clock += std::time::Duration::from_secs(1);
+        }
+        terminal.draw(|f| app.render(f))?;
+    }
+
+    // Stop the engine (closing the ops channel ends its loop), then restore the terminal.
+    drop(engine);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), engine_task).await;
+
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
+    terminal.show_cursor()?;
+    Ok(())
+}
+
+/// Extension trait for anyhow error construction.
+trait AnyhowExt<T> {
+    fn ok_or_anyhow<E: std::fmt::Display>(self, msg: E) -> anyhow::Result<T>;
+}
+
+impl<T> AnyhowExt<T> for Option<T> {
+    fn ok_or_anyhow<E: std::fmt::Display>(self, msg: E) -> anyhow::Result<T> {
+        self.ok_or_else(|| anyhow::anyhow!(msg.to_string()))
+    }
 }
 
 #[cfg(test)]
@@ -868,191 +1053,5 @@ mod tests {
 
         std::env::remove_var("KAVAL_VAULT_DIR");
         std::env::remove_var("KAVAL_VAULT_NO_KEYRING");
-    }
-}
-
-/// Keeps only writable-path entries that are safe and usable.
-///
-/// Landlock cannot grant a path that does not exist, and a grant of `/` would
-/// switch the write confinement off, so both are dropped with a warning.
-fn sanitize_writable_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    paths
-        .into_iter()
-        .filter_map(|p| {
-            if p.parent().is_none() {
-                tracing::warn!("ignoring writable path {}: refusing to open the whole filesystem", p.display());
-                return None;
-            }
-            match p.canonicalize() {
-                Ok(c) if c.parent().is_some() => Some(c),
-                Ok(_) => {
-                    tracing::warn!("ignoring writable path {}: resolves to the filesystem root", p.display());
-                    None
-                }
-                Err(e) => {
-                    tracing::warn!("ignoring writable path {}: {e}", p.display());
-                    None
-                }
-            }
-        })
-        .collect()
-}
-
-/// Maps a discovered model to the protocol's picker row.
-fn model_summary(m: kaval_providers::ModelInfo) -> kaval_protocol::ModelSummary {
-    use kaval_providers::PriceTier;
-    kaval_protocol::ModelSummary {
-        id: m.id,
-        provider: m.provider,
-        context_window: m.context_window,
-        tools: m.capabilities.tools,
-        parallel: m.capabilities.parallel_tool_calls,
-        vision: m.capabilities.vision,
-        reasoning: m.capabilities.reasoning,
-        cost: match m.price_tier {
-            PriceTier::Free => "free",
-            PriceTier::Low => "$",
-            PriceTier::Medium => "$$",
-            PriceTier::High => "$$$",
-        }
-        .to_string(),
-    }
-}
-
-/// Run with TUI. The engine runs on its own task; the UI only exchanges
-/// `Op`/`Event` messages with it and never awaits a turn.
-async fn run_tui(
-    agent_loop: AgentLoop,
-    provider: ProviderConfig,
-    model: String,
-    initial_prompt: Option<String>,
-    jobs: Arc<JobManager>,
-    job_rx: tokio::sync::broadcast::Receiver<kaval_jobs::CompletionEvent>,
-) -> anyhow::Result<()> {
-    // Build the swarm grid panes from the engine's live agent roster before the
-    // engine takes ownership of the loop.
-    let roster = agent_loop.roster();
-    let (engine, engine_task) = engine::spawn(agent_loop, jobs, job_rx);
-    let mut events_rx = engine.subscribe();
-
-    // Announce the provider catalogue (with per-provider key status) once at
-    // startup so the connect overlay can render configured providers at once.
-    if let Ok(vault) = kaval_vault::Vault::open() {
-        let _ = engine.events.send(kaval_protocol::Event::Providers {
-            providers: engine::provider_catalogue(&vault),
-        });
-    }
-
-    // Fill the model picker without blocking startup: discovery runs on its
-    // own task and falls back to the bundled list (marked stale) on failure.
-    {
-        let tx = engine.events.clone();
-        let provider_name = provider.label().to_string();
-        tokio::spawn(async move {
-            let (infos, fresh) = match provider.model_kind() {
-                Some(kind) => kaval_providers::ModelLister::new().list(kind).await,
-                None => (Vec::new(), true),
-            };
-            let mut models: Vec<kaval_protocol::ModelSummary> =
-                infos.into_iter().map(model_summary).collect();
-            // Always offer the configured model, even if discovery missed it.
-            if !models.iter().any(|m| m.id == model) {
-                models.insert(0, kaval_protocol::ModelSummary {
-                    id: model,
-                    provider: provider_name,
-                    context_window: None,
-                    tools: true,
-                    parallel: true,
-                    vision: false,
-                    reasoning: false,
-                    cost: "?".to_string(),
-                });
-            }
-            let _ = tx.send(kaval_protocol::Event::Models { models, stale: !fresh });
-        });
-    }
-
-    enable_raw_mode()?;
-    let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-
-    let mut app = App::new();
-    app.provider = provider.label().to_string();
-    app.set_swarm_roster(&roster);
-
-    if let Some(prompt) = initial_prompt {
-        app.transcript.push(kaval_tui::state::TranscriptLine::User(prompt.clone()));
-        let _ = engine.ops.send(Op::SendUserMessage { text: prompt }).await;
-    }
-
-    let mut last_tick = Instant::now();
-    let mut last_clock = Instant::now();
-    'ui: loop {
-        // Drain engine events without blocking.
-        loop {
-            match events_rx.try_recv() {
-                Ok(ev) => app.handle_event(ev),
-                Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
-                Err(_) => break,
-            }
-        }
-
-        if event::poll(std::time::Duration::from_millis(10))? {
-            let ev = event::read()?;
-            if let CrosstermEvent::Mouse(m) = &ev {
-                use crossterm::event::MouseEventKind;
-                match m.kind {
-                    MouseEventKind::ScrollUp => app.scroll = app.scroll.saturating_add(3),
-                    MouseEventKind::ScrollDown => app.scroll = app.scroll.saturating_sub(3),
-                    _ => {}
-                }
-            }
-            if let CrosstermEvent::Key(key) = ev {
-                if matches!(key.code, crossterm::event::KeyCode::Char('c') | crossterm::event::KeyCode::Char('q')
-                    if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL))
-                {
-                    let _ = engine.ops.try_send(Op::Cancel);
-                    break 'ui;
-                }
-                if let OpOutcome::Send(op) = app.handle_key(key) {
-                    if let Op::Approve { id, allow } = &op {
-                        info!("Approval: {} -> {}", id, allow);
-                    }
-                    let _ = engine.ops.try_send(op);
-                }
-            }
-        }
-
-        if last_tick.elapsed() >= std::time::Duration::from_millis(33) {
-            app.tick();
-            last_tick = Instant::now();
-        }
-        if last_clock.elapsed() >= std::time::Duration::from_secs(1) {
-            app.clock_tick();
-            last_clock += std::time::Duration::from_secs(1);
-        }
-        terminal.draw(|f| app.render(f))?;
-    }
-
-    // Stop the engine (closing the ops channel ends its loop), then restore the terminal.
-    drop(engine);
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), engine_task).await;
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
-    terminal.show_cursor()?;
-    Ok(())
-}
-
-/// Extension trait for anyhow error construction.
-trait AnyhowExt<T> {
-    fn ok_or_anyhow<E: std::fmt::Display>(self, msg: E) -> anyhow::Result<T>;
-}
-
-impl<T> AnyhowExt<T> for Option<T> {
-    fn ok_or_anyhow<E: std::fmt::Display>(self, msg: E) -> anyhow::Result<T> {
-        self.ok_or_else(|| anyhow::anyhow!(msg.to_string()))
     }
 }

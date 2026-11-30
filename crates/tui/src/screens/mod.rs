@@ -214,7 +214,7 @@ pub fn modal_fit(
     title: impl Into<String>,
 ) -> Rect {
     let h = area.height.max(1) as u32;
-    let percent_y = (((content_rows as u32 + 2) * 100 + h - 1) / h).clamp(10, 90) as u16;
+    let percent_y = (((content_rows as u32 + 2) * 100).div_ceil(h)).clamp(10, 90) as u16;
     modal(frame, area, percent_x, percent_y, title)
 }
 

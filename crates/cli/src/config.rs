@@ -3,7 +3,6 @@
 use std::path::PathBuf;
 
 use anyhow::Result;
-use dirs;
 use serde::{Deserialize, Serialize};
 
 /// Provider configuration.

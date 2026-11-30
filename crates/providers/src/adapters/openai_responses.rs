@@ -89,7 +89,27 @@ fn build_body(req: &ChatRequest, stream: bool) -> Value {
         input.push(json!({ "role": "system", "content": system }));
     }
     for message in messages {
+        if message.role == Role::Tool {
+            // The Responses API wants tool results as their own item type,
+            // correlated with the `function_call`'s `call_id`.
+            input.push(json!({
+                "type": "function_call_output",
+                "call_id": message.tool_call_id.clone().unwrap_or_default(),
+                "output": message.content,
+            }));
+            continue;
+        }
         input.push(json!({ "role": role_str(message.role), "content": message.content }));
+        if let Some(calls) = &message.tool_calls {
+            for call in calls {
+                input.push(json!({
+                    "type": "function_call",
+                    "call_id": call.id,
+                    "name": call.name,
+                    "arguments": call.arguments,
+                }));
+            }
+        }
     }
 
     let mut body = json!({
@@ -169,6 +189,7 @@ fn parse_response(value: &Value) -> Result<ChatResponse> {
         } else {
             Some(tool_calls)
         },
+        tool_call_id: None,
     };
     let finish_reason = value
         .get("status")

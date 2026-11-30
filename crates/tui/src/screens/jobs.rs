@@ -89,5 +89,5 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
         height: inner.height.saturating_sub(1),
         ..inner
     };
-    frame.render_widget(Paragraph::new(lines), body);
+    frame.render_widget(Paragraph::new(lines).scroll((app.overlay_scroll, 0)), body);
 }

@@ -8,10 +8,21 @@ use kaval_tui::layout;
 use kaval_tui::state::{DockState, OpOutcome, TodoState};
 use kaval_tui::App;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 
 fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
     KeyEvent::new(code, mods)
+}
+
+fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
 }
 
 #[test]
@@ -22,14 +33,206 @@ fn key_release_does_not_type_the_character_twice() {
     app.handle_key(KeyEvent::new_with_kind(
         KeyCode::Char('a'),
         KeyModifiers::NONE,
-        crossterm::event::KeyEventKind::Press,
+        KeyEventKind::Press,
     ));
     app.handle_key(KeyEvent::new_with_kind(
         KeyCode::Char('a'),
         KeyModifiers::NONE,
-        crossterm::event::KeyEventKind::Release,
+        KeyEventKind::Release,
     ));
     assert_eq!(app.prompt, "a");
+}
+
+#[test]
+fn arrow_keys_move_the_prompt_cursor_and_insert_in_the_middle() {
+    let mut app = App::new();
+    for c in "abc".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    assert_eq!(app.prompt_cursor, 3);
+
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('X'), KeyModifiers::NONE));
+    assert_eq!(app.prompt, "aXbc");
+    assert_eq!(app.prompt_cursor, 2, "cursor follows the inserted char");
+
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('_'), KeyModifiers::NONE));
+    assert_eq!(app.prompt, "_aXbc");
+
+    app.handle_key(key(KeyCode::End, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    assert_eq!(app.prompt, "_aXb");
+    assert_eq!(app.prompt_cursor, 4);
+}
+
+#[test]
+fn delete_removes_the_character_under_the_cursor() {
+    let mut app = App::new();
+    for c in "abc".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key(key(KeyCode::Home, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Delete, KeyModifiers::NONE));
+    assert_eq!(app.prompt, "bc");
+    assert_eq!(app.prompt_cursor, 0);
+}
+
+#[test]
+fn ctrl_arrow_keys_move_by_words() {
+    let mut app = App::new();
+    for c in "alpha beta gamma".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key(key(KeyCode::Left, KeyModifiers::CONTROL));
+    assert_eq!(app.prompt_cursor, "alpha beta ".len());
+    app.handle_key(key(KeyCode::Left, KeyModifiers::CONTROL));
+    assert_eq!(app.prompt_cursor, "alpha ".len());
+    app.handle_key(key(KeyCode::Right, KeyModifiers::CONTROL));
+    assert_eq!(app.prompt_cursor, "alpha beta ".len());
+}
+
+#[test]
+fn up_and_down_recall_submitted_prompts() {
+    let mut app = App::new();
+    for text in ["one", "two"] {
+        for c in text.chars() {
+            app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    }
+    assert!(app.prompt.is_empty());
+    assert_eq!(app.history, vec!["one".to_string(), "two".to_string()]);
+
+    app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.prompt, "two");
+    assert_eq!(app.prompt_cursor, 3);
+    app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.prompt, "one");
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.prompt, "two");
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.prompt, "", "the live draft comes back");
+}
+
+#[test]
+fn palette_arrows_choose_the_command_that_enter_runs() {
+    let mut app = App::new();
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    assert_eq!(app.overlay, Overlay::Palette);
+    // Empty query lists /model first; Down moves to /jobs (index 4).
+    for _ in 0..4 {
+        app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    }
+    assert_eq!(app.palette_cursor, 4);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::Jobs);
+}
+
+#[test]
+fn enter_does_not_dismiss_the_approval_modal() {
+    let mut app = App::new();
+    app.handle_event(Event::ApprovalNeeded {
+        id: "a1".into(),
+        tool: "shell".into(),
+        summary: "rm -rf /".into(),
+    });
+    let outcome = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(outcome, OpOutcome::None));
+    assert_eq!(app.overlay, Overlay::Approval);
+    assert_eq!(app.approvals.len(), 1);
+}
+
+#[test]
+fn enter_in_a_read_only_overlay_closes_it_without_sending_the_prompt() {
+    let mut app = App::new();
+    for c in "hi".chars() {
+        app.handle_action(keymap::Action::Char(c));
+    }
+    app.overlay = Overlay::Jobs;
+    let outcome = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(matches!(outcome, OpOutcome::None));
+    assert_eq!(app.overlay, Overlay::None);
+    assert_eq!(app.prompt, "hi", "the draft is untouched");
+}
+
+#[test]
+fn model_picker_arrows_move_and_wrap_the_selection() {
+    let mut app = kaval_tui::mock::model_picker_app();
+    app.overlay = Overlay::ModelPicker;
+    app.model_cursor = 0;
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.model_cursor, 1);
+    app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.model_cursor, 2, "Up wraps to the last row");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::None);
+}
+
+#[test]
+fn mouse_click_focuses_the_prompt_and_the_wheel_scrolls() {
+    let mut app = kaval_tui::mock::main_app();
+    app.focus = Focus::Transcript;
+    let _ = kaval_tui::render_to_string(&app, 100, 40);
+    let hit = app.hit_layout();
+    assert!(hit.prompt.height > 0, "prompt band recorded: {hit:?}");
+
+    app.handle_mouse(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.prompt.x + 4,
+        hit.prompt.y + 1,
+    ));
+    assert_eq!(app.focus, Focus::Prompt, "clicking the input focuses it");
+
+    app.scroll = 0;
+    app.handle_mouse(mouse(
+        MouseEventKind::ScrollUp,
+        hit.transcript.x + 1,
+        hit.transcript.y + 1,
+    ));
+    assert_eq!(app.scroll, 3);
+}
+
+#[test]
+fn mouse_click_selects_a_palette_row() {
+    let mut app = App::new();
+    app.handle_action(keymap::Action::OpenPalette);
+    let _ = kaval_tui::render_to_string(&app, 100, 40);
+    let list = app.hit_layout().overlay_list;
+    assert!(list.height > 0, "palette list recorded");
+    // Row 4 is /jobs; click it, then Enter runs the highlighted command.
+    app.handle_mouse(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        list.x + 2,
+        list.y + 4,
+    ));
+    assert_eq!(app.palette_cursor, 4);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::Jobs);
+}
+
+#[test]
+fn mouse_wheel_moves_the_palette_selection() {
+    let mut app = App::new();
+    app.handle_action(keymap::Action::OpenPalette);
+    let _ = kaval_tui::render_to_string(&app, 100, 40);
+    let hit = app.hit_layout();
+    let (x, y) = (hit.overlay.x + 1, hit.overlay.y + 1);
+    app.handle_mouse(mouse(MouseEventKind::ScrollDown, x, y));
+    assert_eq!(app.palette_cursor, 1);
+    app.handle_mouse(mouse(MouseEventKind::ScrollUp, x, y));
+    assert_eq!(app.palette_cursor, 0);
+}
+
+#[test]
+fn mouse_click_outside_an_overlay_closes_it() {
+    let mut app = App::new();
+    app.handle_action(keymap::Action::OpenPalette);
+    let _ = kaval_tui::render_to_string(&app, 100, 40);
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0));
+    assert_eq!(app.overlay, Overlay::None);
 }
 
 #[test]

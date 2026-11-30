@@ -28,7 +28,7 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
 
     lines.push(Line::from(""));
     lines.push(hint_bar(&[("esc", "close")]));
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines).scroll((app.overlay_scroll, 0)), inner);
 }
 
 /// Appends `node` and its subtree.

@@ -33,6 +33,7 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
         &app.diff_left,
         theme::danger(),
         '\u{2212}',
+        app.overlay_scroll,
     );
     render_side(
         frame,
@@ -41,6 +42,7 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
         &app.diff_right,
         theme::success(),
         '+',
+        app.overlay_scroll,
     );
 
     let hints = hint_bar(&[
@@ -65,6 +67,7 @@ fn render_side(
     lines: &[String],
     color: theme::Color,
     marker: char,
+    scroll: u16,
 ) {
     let block = panel(label, false);
     let body = block.inner(area);
@@ -94,5 +97,5 @@ fn render_side(
     if rendered.is_empty() {
         rendered.push(Line::from(Span::styled("(no changes)", theme::muted())));
     }
-    frame.render_widget(Paragraph::new(rendered), body);
+    frame.render_widget(Paragraph::new(rendered).scroll((scroll, 0)), body);
 }

@@ -1,6 +1,6 @@
 //! Command palette: type to filter, enter to run.
 
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
@@ -10,11 +10,11 @@ use crate::theme::{self, glyph};
 use crate::wrap;
 
 /// A palette command entry.
-struct Cmd {
+pub struct Cmd {
     /// Command token.
-    name: &'static str,
+    pub name: &'static str,
     /// Description.
-    desc: &'static str,
+    pub desc: &'static str,
 }
 
 const COMMANDS: &[Cmd] = &[
@@ -33,7 +33,7 @@ const COMMANDS: &[Cmd] = &[
 ];
 
 /// Commands matching `query` (name or description, case-insensitive).
-fn matches(query: &str) -> Vec<&'static Cmd> {
+pub fn filtered(query: &str) -> Vec<&'static Cmd> {
     let q = query.trim().to_lowercase();
     let q = q.trim_start_matches('/');
     COMMANDS
@@ -42,14 +42,10 @@ fn matches(query: &str) -> Vec<&'static Cmd> {
         .collect()
 }
 
-/// The action for the best match of `query` (exact command name wins).
-pub fn resolve(query: &str) -> Option<crate::keymap::Action> {
+/// The action for a command.
+pub fn action_for(cmd: &Cmd) -> crate::keymap::Action {
     use crate::keymap::Action;
-    let q = query.trim().to_lowercase();
-    let list = matches(&q);
-    let exact = list.iter().find(|c| c.name == q || c.name.trim_start_matches('/') == q.trim_start_matches('/'));
-    let cmd = exact.copied().or_else(|| list.first().copied())?;
-    Some(match cmd.name {
+    match cmd.name {
         "/model" | "/models" => Action::OpenModelPicker,
         "/monitor" => Action::CycleDock,
         "/jobs" => Action::OpenJobs,
@@ -58,7 +54,23 @@ pub fn resolve(query: &str) -> Option<crate::keymap::Action> {
         "/branch" | "/rewind" => Action::OpenSessionTree,
         "/connect" => Action::OpenConnect,
         _ => Action::None,
-    })
+    }
+}
+
+/// The action for the best match of `query` (exact command name wins).
+pub fn resolve(query: &str) -> Option<crate::keymap::Action> {
+    let q = query.trim().to_lowercase();
+    let list = filtered(&q);
+    let exact = list.iter().find(|c| c.name == q || c.name.trim_start_matches('/') == q.trim_start_matches('/'));
+    let cmd = exact.copied().or_else(|| list.first().copied())?;
+    Some(action_for(cmd))
+}
+
+/// The action at the highlighted row of the filtered list.
+pub fn action_at(query: &str, cursor: usize) -> Option<crate::keymap::Action> {
+    let list = filtered(query);
+    list.get(cursor.min(list.len().saturating_sub(1)))
+        .map(|cmd| action_for(cmd))
 }
 
 /// Renders the command palette overlay.
@@ -93,22 +105,26 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
             ..inner
         },
     );
+    // Put the real terminal cursor after the query so typing is visible.
+    let prefix = wrap::width(&format!("{} ", glyph::PROMPT));
+    let x = inner
+        .x
+        .saturating_add((prefix + wrap::width(&app.palette_query)) as u16)
+        .min(inner.x + inner.width.saturating_sub(1));
+    frame.set_cursor_position(Position::new(x, inner.y));
 
-    let filter = app.palette_query.to_lowercase();
+    let list = filtered(&app.palette_query);
+    let selected = app.palette_cursor.min(list.len().saturating_sub(1));
     let mut lines: Vec<Line<'static>> = Vec::new();
     // Query row + gap are already spent; leave one gap and one hint row below.
     let max_rows = (inner.height as usize).saturating_sub(4);
-    for (i, cmd) in COMMANDS.iter().enumerate() {
+    let mut rows_shown = 0usize;
+    for (row, cmd) in list.iter().enumerate() {
         if lines.len() >= max_rows {
             break;
         }
-        if !filter.is_empty()
-            && !cmd.name.to_lowercase().contains(&filter)
-            && !cmd.desc.to_lowercase().contains(&filter)
-        {
-            continue;
-        }
-        let pointer = if i == 0 {
+        rows_shown += 1;
+        let pointer = if row == selected {
             Span::styled(
                 format!("{} ", glyph::POINTER),
                 theme::bold_fg(theme::accent()),
@@ -123,13 +139,18 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
         ]));
     }
     if lines.is_empty() {
+        rows_shown = 1;
         lines.push(Line::from(Span::styled(
             "no matching commands",
             theme::muted(),
         )));
     }
     lines.push(Line::from(""));
-    lines.push(hint_bar(&[("enter", "run"), ("esc", "close")]));
+    lines.push(hint_bar(&[
+        ("↑↓", "move"),
+        ("enter", "run"),
+        ("esc", "close"),
+    ]));
 
     let body = Rect {
         y: inner.y + 2,
@@ -137,4 +158,12 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
         ..inner
     };
     frame.render_widget(Paragraph::new(lines), body);
+    app.set_overlay_hit(
+        inner,
+        Rect {
+            y: body.y,
+            height: (rows_shown as u16).min(body.height),
+            ..body
+        },
+    );
 }

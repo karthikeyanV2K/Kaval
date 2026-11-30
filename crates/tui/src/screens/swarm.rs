@@ -16,6 +16,7 @@ use crate::App;
 /// Renders the swarm view: grid of agent panes + shared prompt + status footer.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     let bands = layout::main_bands(area, app.dock);
+    app.set_bands(bands);
     canvas(frame, area);
     fill(frame, bands.header, theme::bar());
     frame.render_widget(
@@ -24,6 +25,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     );
 
     let panes = app.visible_panes();
+    let indices = app.visible_pane_indices();
     let grid = crate::grid::compute(
         bands.transcript,
         panes.len(),
@@ -33,11 +35,13 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     );
 
     match grid.mode {
-        GridMode::Tabs => render_tabs(app, frame, bands.transcript, &panes),
+        GridMode::Tabs => render_tabs(app, frame, bands.transcript, &panes, &indices),
         GridMode::Grid => {
             for (i, rect) in grid.panes.iter().enumerate() {
                 if let Some(pane) = panes.get(i) {
-                    let focused = app.focus == crate::Focus::Pane(i);
+                    let index = indices.get(i).copied().unwrap_or(i);
+                    app.push_pane_hit(index, *rect);
+                    let focused = app.focus == crate::Focus::Pane(index);
                     render_pane(app, frame, *rect, pane, focused);
                 }
             }
@@ -142,11 +146,15 @@ fn state_color(state: AgentState) -> theme::Color {
     }
 }
 
-fn render_tabs(app: &App, frame: &mut Frame, area: Rect, panes: &[&Pane]) {
-    let focused = match app.focus {
-        crate::Focus::Pane(i) => i,
-        _ => 0,
+fn render_tabs(app: &App, frame: &mut Frame, area: Rect, panes: &[&Pane], indices: &[usize]) {
+    let focused_index = match app.focus {
+        crate::Focus::Pane(i) => Some(i),
+        _ => None,
     };
+    let focused = indices
+        .iter()
+        .position(|i| Some(*i) == focused_index)
+        .unwrap_or(0);
     let rows = layout::rows(area, 2);
     if rows.len() < 2 {
         return;
@@ -167,6 +175,9 @@ fn render_tabs(app: &App, frame: &mut Frame, area: Rect, panes: &[&Pane]) {
     frame.render_widget(Paragraph::new(Line::from(spans)), rows[0]);
 
     if let Some(pane) = panes.get(focused) {
+        if let Some(index) = indices.get(focused) {
+            app.push_pane_hit(*index, rows[1]);
+        }
         render_pane(app, frame, rows[1], pane, true);
     }
 }

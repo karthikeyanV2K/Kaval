@@ -4,7 +4,7 @@
 //! follow streaming output, scroll by page, and show a scrollbar — a paragraph
 //! with built-in wrapping cannot do any of those.
 
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -29,6 +29,7 @@ pub fn render(app: &App, frame: &mut Frame, area: Rect) {
         0
     };
     let bands = layout::main_bands_fit(area, app.dock, content_rows);
+    app.set_bands(bands);
     canvas(frame, area);
     render_header(app, frame, bands.header);
     render_transcript(app, frame, bands.transcript);
@@ -470,30 +471,58 @@ pub(crate) fn render_prompt(app: &App, frame: &mut Frame, area: Rect) {
     let block = panel(title, focused);
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    app.set_prompt_inner(inner);
     if inner.height == 0 || inner.width == 0 {
         return;
     }
 
-    let line = if app.prompt.is_empty() {
-        Line::from(vec![
-            Span::styled(
-                format!("{} ", glyph::PROMPT),
-                theme::bold_fg(theme::accent()),
-            ),
+    let prefix = format!("{} ", glyph::PROMPT);
+    let prefix_w = wrap::width(&prefix);
+    let cursor = {
+        let mut c = app.prompt_cursor.min(app.prompt.len());
+        while !app.prompt.is_char_boundary(c) {
+            c -= 1;
+        }
+        c
+    };
+
+    if app.prompt.is_empty() {
+        let line = Line::from(vec![
+            Span::styled(prefix, theme::bold_fg(theme::accent())),
             Span::styled(
                 "Ask kaval to build, fix, or explain — enter to send",
                 theme::muted(),
             ),
-        ])
+        ]);
+        frame.render_widget(Paragraph::new(line), inner);
+        app.set_prompt_scroll(0);
+        if focused {
+            frame.set_cursor_position(Position::new(inner.x + prefix_w as u16, inner.y));
+        }
+        return;
+    }
+
+    // Keep the cursor on screen by scrolling the text left when it overflows.
+    let cursor_col = wrap::width(&app.prompt[..cursor]);
+    let avail = inner.width as usize;
+    let scroll = (prefix_w + cursor_col + 1).saturating_sub(avail) as u16;
+    app.set_prompt_scroll(scroll);
+
+    let full = format!("{prefix}{}", app.prompt);
+    let visible = if scroll == 0 {
+        full
     } else {
-        Line::from(vec![
-            Span::styled(
-                format!("{} ", glyph::PROMPT),
-                theme::bold_fg(theme::accent()),
-            ),
-            Span::styled(app.prompt.clone(), theme::body()),
-            Span::styled("▏", theme::fg(theme::accent())),
-        ])
+        wrap::skip_width(&full, scroll as usize)
     };
-    frame.render_widget(Paragraph::new(line), inner);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(visible, theme::body()))),
+        inner,
+    );
+
+    if focused {
+        let x = (inner.x as usize + prefix_w + cursor_col)
+            .saturating_sub(scroll as usize)
+            .clamp(inner.x as usize, (inner.x + inner.width.saturating_sub(1)) as usize);
+        frame.set_cursor_position(Position::new(x as u16, inner.y));
+    }
 }

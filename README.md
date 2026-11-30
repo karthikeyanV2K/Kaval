@@ -34,6 +34,24 @@ Useful flags: `--headless --prompt "..."` for a one-shot run, `--config <path>`,
 The config file lives at `%APPDATA%\kaval\config.toml` on Windows and
 `~/.config/kaval/config.toml` elsewhere.
 
+### Keyboard and mouse
+
+The input line is a real editor: **←/→** move the cursor, **Ctrl+←/Ctrl+→** move
+by word, **Home/End** jump to the start/end, and **Delete** removes the
+character under the cursor. **↑/↓** recall submitted prompts (your draft comes
+back when you reach the bottom). **Enter** sends, **Esc** cancels the turn.
+
+**Ctrl+K** opens the command palette and **Ctrl+M** the model picker. In any
+list, **↑/↓** move the highlight and **Enter** runs the highlighted command or
+closes the dialog; **Esc** closes. Enter never sends a hidden prompt while a
+dialog is open.
+
+Mouse input works too: click the input line to focus it (the cursor lands at the
+clicked column), click the transcript or dock to focus them, click an agent pane
+to focus it, and use the wheel to scroll the transcript or move through an open
+list. Clicking outside a dialog closes it (approval prompts still need **y** or
+**n**).
+
 ---
 
 ## 1. Architecture

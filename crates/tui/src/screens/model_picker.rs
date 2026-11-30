@@ -10,6 +10,21 @@ use crate::state::ModelEntry;
 use crate::theme;
 use crate::wrap;
 
+/// Indices into `app.models` that pass the provider/name filter.
+pub fn visible_indices(app: &crate::App) -> Vec<usize> {
+    let filter = app.model_filter.to_lowercase();
+    app.models
+        .iter()
+        .enumerate()
+        .filter(|(_, model)| {
+            filter.is_empty()
+                || model.name.to_lowercase().contains(&filter)
+                || model.provider.to_lowercase().contains(&filter)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
 /// Renders the model picker overlay.
 pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
     let title = if app.models_stale {
@@ -26,19 +41,19 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
     lines.push(providers_line(app));
     lines.push(screens::rule(inner.width));
 
-    let filter = app.model_filter.to_lowercase();
-    let mut shown = 0usize;
-    for (i, model) in app.models.iter().enumerate() {
-        if !filter.is_empty()
-            && !model.name.to_lowercase().contains(&filter)
-            && !model.provider.to_lowercase().contains(&filter)
-        {
-            continue;
+    let visible = visible_indices(app);
+    let selected = app.model_cursor.min(visible.len().saturating_sub(1));
+    let list_y = inner.y + 2;
+    let mut rows_shown = 0u16;
+    for (row, &i) in visible.iter().enumerate() {
+        if row as u16 >= inner.height.saturating_sub(2) {
+            break;
         }
-        shown += 1;
-        lines.push(model_row(model, i == 0));
+        rows_shown += 1;
+        lines.push(model_row(&app.models[i], row == selected));
     }
-    if shown == 0 {
+    if visible.is_empty() {
+        rows_shown = 1;
         lines.push(Line::from(Span::styled(
             "no models match the filter",
             theme::muted(),
@@ -47,14 +62,20 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
 
     lines.push(Line::from(""));
     lines.push(hint_bar(&[
-        ("enter", "select"),
+        ("↑↓", "move"),
+        ("enter", "close"),
         ("r", "refresh"),
-        ("p", "probe"),
-        ("k", "key"),
-        ("f", "favorite"),
         ("esc", "close"),
     ]));
     frame.render_widget(Paragraph::new(lines), inner);
+    app.set_overlay_hit(
+        inner,
+        Rect {
+            y: list_y,
+            height: rows_shown,
+            ..inner
+        },
+    );
 }
 
 fn providers_line(app: &crate::App) -> Line<'static> {

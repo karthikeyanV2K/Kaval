@@ -6,6 +6,34 @@
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+/// Display width of `text` in terminal cells.
+pub fn width(text: &str) -> usize {
+    text.width()
+}
+
+/// Drops the first `skip` display columns of `text`.
+///
+/// A wide character is dropped whole when the skip point lands inside it, so
+/// the result never starts with half a glyph.
+pub fn skip_width(text: &str, skip: usize) -> String {
+    if skip == 0 {
+        return text.to_string();
+    }
+    let mut used = 0usize;
+    for (i, ch) in text.char_indices() {
+        if used >= skip {
+            return text[i..].to_string();
+        }
+        let w = ch.width().unwrap_or(0);
+        if used + w > skip {
+            // The skip point lands inside a wide glyph: drop it whole.
+            return text[i + ch.len_utf8()..].to_string();
+        }
+        used += w;
+    }
+    String::new()
+}
+
 /// Wraps `text` to `width` columns, honouring explicit newlines.
 ///
 /// Words are kept intact where they fit; a word longer than `width` is split
@@ -137,5 +165,16 @@ mod tests {
     fn one_line_flattens_and_truncates() {
         assert_eq!(one_line("a\nb\nc", 20), "a · b · c");
         assert_eq!(one_line("hello world", 6), "hello…");
+    }
+
+    #[test]
+    fn skips_display_columns_without_splitting_glyphs() {
+        assert_eq!(skip_width("abc", 0), "abc");
+        assert_eq!(skip_width("abc", 1), "bc");
+        assert_eq!(skip_width("abc", 3), "");
+        assert_eq!(skip_width("abc", 9), "");
+        // "界" is two columns wide; a skip point inside it drops it whole.
+        assert_eq!(skip_width("a界b", 2), "b");
+        assert_eq!(skip_width("a界b", 3), "b");
     }
 }

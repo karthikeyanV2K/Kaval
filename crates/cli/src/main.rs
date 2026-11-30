@@ -711,6 +711,25 @@ fn model_summary(m: kaval_providers::ModelInfo) -> kaval_protocol::ModelSummary 
     }
 }
 
+/// Forward an [`OpOutcome`] from the UI to the engine.
+fn dispatch(outcome: OpOutcome, engine: &engine::Engine) {
+    let send = |op: Op| {
+        if let Op::Approve { id, allow } = &op {
+            info!("Approval: {} -> {}", id, allow);
+        }
+        let _ = engine.ops.try_send(op);
+    };
+    match outcome {
+        OpOutcome::None => {}
+        OpOutcome::Send(op) => send(op),
+        OpOutcome::SendMany(ops) => {
+            for op in ops {
+                send(op);
+            }
+        }
+    }
+}
+
 /// Run with TUI. The engine runs on its own task; the UI only exchanges
 /// `Op`/`Event` messages with it and never awaits a turn.
 async fn run_tui(
@@ -792,28 +811,18 @@ async fn run_tui(
         }
 
         if event::poll(std::time::Duration::from_millis(10))? {
-            let ev = event::read()?;
-            if let CrosstermEvent::Mouse(m) = &ev {
-                use crossterm::event::MouseEventKind;
-                match m.kind {
-                    MouseEventKind::ScrollUp => app.scroll = app.scroll.saturating_add(3),
-                    MouseEventKind::ScrollDown => app.scroll = app.scroll.saturating_sub(3),
-                    _ => {}
-                }
-            }
-            if let CrosstermEvent::Key(key) = ev {
-                if matches!(key.code, crossterm::event::KeyCode::Char('c') | crossterm::event::KeyCode::Char('q')
-                    if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL))
-                {
-                    let _ = engine.ops.try_send(Op::Cancel);
-                    break 'ui;
-                }
-                if let OpOutcome::Send(op) = app.handle_key(key) {
-                    if let Op::Approve { id, allow } = &op {
-                        info!("Approval: {} -> {}", id, allow);
+            match event::read()? {
+                CrosstermEvent::Mouse(mouse) => dispatch(app.handle_mouse(mouse), &engine),
+                CrosstermEvent::Key(key) => {
+                    if matches!(key.code, crossterm::event::KeyCode::Char('c') | crossterm::event::KeyCode::Char('q')
+                        if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL))
+                    {
+                        let _ = engine.ops.try_send(Op::Cancel);
+                        break 'ui;
                     }
-                    let _ = engine.ops.try_send(op);
+                    dispatch(app.handle_key(key), &engine);
                 }
+                _ => {}
             }
         }
 

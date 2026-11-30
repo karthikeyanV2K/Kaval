@@ -1,7 +1,14 @@
 //! The [`App`] state machine: owns all TUI state and dispatches rendering.
 
+use std::cell::{Cell, RefCell};
+
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use kaval_protocol::{Event, JobState, Op, StopReason};
+use ratatui::layout::{Position, Rect};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthChar;
 
 use crate::grid::{GridLayout, GridPreset};
 use crate::keymap::{self, Action};
@@ -44,6 +51,30 @@ pub enum Focus {
     Transcript,
     /// A specific agent pane (index).
     Pane(usize),
+}
+
+/// Rectangles recorded during the last render, used for mouse hit-testing.
+///
+/// `render` takes `&self` (the CLI hands it to `terminal.draw`), so the cache
+/// lives in a [`Cell`] and is refreshed on every frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HitLayout {
+    /// Whole terminal area.
+    pub area: Rect,
+    /// Transcript scrollback region.
+    pub transcript: Rect,
+    /// Monitor dock region.
+    pub dock: Rect,
+    /// Outer prompt panel.
+    pub prompt: Rect,
+    /// Prompt text area (inside the border and padding).
+    pub prompt_inner: Rect,
+    /// Statusline region.
+    pub footer: Rect,
+    /// Open overlay's inner area.
+    pub overlay: Rect,
+    /// Clickable rows inside an overlay list.
+    pub overlay_list: Rect,
 }
 
 /// The top-level application state.
@@ -91,6 +122,26 @@ pub struct App {
     pub zoom: Option<usize>,
     /// Prompt input buffer.
     pub prompt: String,
+    /// Cursor position in [`App::prompt`], as a byte index on a char boundary.
+    pub prompt_cursor: usize,
+    /// Submitted prompts, oldest first, recalled with Up/Down.
+    pub history: Vec<String>,
+    /// Index into [`App::history`] while browsing; `None` means the live draft.
+    pub history_pos: Option<usize>,
+    /// Draft saved when history browsing started.
+    history_draft: String,
+    /// Highlighted row in the filtered command palette.
+    pub palette_cursor: usize,
+    /// Highlighted row in the filtered model picker.
+    pub model_cursor: usize,
+    /// Scroll offset (in rows) for non-interactive overlays.
+    pub overlay_scroll: u16,
+    /// Layout recorded by the last render for mouse handling.
+    hit: Cell<HitLayout>,
+    /// Agent pane rectangles from the last render, paired with their pane index.
+    pane_hits: RefCell<Vec<(usize, Rect)>>,
+    /// Horizontal prompt scroll in columns, recorded by the last render.
+    prompt_scroll: Cell<u16>,
     /// Spinner tick counter (advanced by [`App::tick`]).
     pub tick: u64,
     /// Current diff file label.
@@ -160,6 +211,16 @@ impl App {
             preset: GridPreset::TwoCol,
             zoom: None,
             prompt: String::new(),
+            prompt_cursor: 0,
+            history: Vec::new(),
+            history_pos: None,
+            history_draft: String::new(),
+            palette_cursor: 0,
+            model_cursor: 0,
+            overlay_scroll: 0,
+            hit: Cell::new(HitLayout::default()),
+            pane_hits: RefCell::new(Vec::new()),
+            prompt_scroll: Cell::new(0),
             tick: 0,
             diff_file: String::new(),
             diff_left: Vec::new(),
@@ -173,6 +234,236 @@ impl App {
             scroll: 0,
             provider: String::new(),
             busy: false,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Render-recorded layout (mouse hit-testing)
+    // -----------------------------------------------------------------------
+
+    /// The hit rectangles recorded by the last rendered frame.
+    pub fn hit_layout(&self) -> HitLayout {
+        self.hit.get()
+    }
+
+    /// Records the whole terminal area for the current frame.
+    pub fn set_hit_area(&self, area: Rect) {
+        let mut hit = self.hit.get();
+        hit.area = area;
+        self.hit.set(hit);
+    }
+
+    /// Records the main-screen bands.
+    pub fn set_bands(&self, bands: layout::MainBands) {
+        let mut hit = self.hit.get();
+        hit.transcript = bands.transcript;
+        hit.dock = bands.dock;
+        hit.prompt = bands.prompt;
+        hit.footer = bands.footer;
+        self.hit.set(hit);
+    }
+
+    /// Records the prompt text area inside its panel.
+    pub fn set_prompt_inner(&self, inner: Rect) {
+        let mut hit = self.hit.get();
+        hit.prompt_inner = inner;
+        self.hit.set(hit);
+    }
+
+    /// Records the open overlay's inner and clickable-list rectangles.
+    pub fn set_overlay_hit(&self, inner: Rect, list: Rect) {
+        let mut hit = self.hit.get();
+        hit.overlay = inner;
+        hit.overlay_list = list;
+        self.hit.set(hit);
+    }
+
+    /// Clears the pane rectangles at the start of a frame.
+    pub fn clear_pane_hits(&self) {
+        self.pane_hits.borrow_mut().clear();
+    }
+
+    /// Appends one pane rectangle, paired with the pane's real index.
+    pub fn push_pane_hit(&self, index: usize, rect: Rect) {
+        self.pane_hits.borrow_mut().push((index, rect));
+    }
+
+    /// Rectangles of the visible agent panes from the last render.
+    pub fn pane_hits(&self) -> Vec<(usize, Rect)> {
+        self.pane_hits.borrow().clone()
+    }
+
+    /// Records the horizontal prompt scroll used by the last render.
+    pub fn set_prompt_scroll(&self, cols: u16) {
+        self.prompt_scroll.set(cols);
+    }
+
+    /// Horizontal prompt scroll (columns) from the last render.
+    pub fn prompt_scroll(&self) -> u16 {
+        self.prompt_scroll.get()
+    }
+
+    // -----------------------------------------------------------------------
+    // Prompt editing
+    // -----------------------------------------------------------------------
+
+    /// Cursor clamped to the buffer and to a UTF-8 char boundary.
+    fn cursor(&self) -> usize {
+        let mut c = self.prompt_cursor.min(self.prompt.len());
+        while !self.prompt.is_char_boundary(c) {
+            c -= 1;
+        }
+        c
+    }
+
+    fn prev_boundary(&self) -> usize {
+        self.prompt[..self.cursor()]
+            .char_indices()
+            .last()
+            .map(|(i, _)| i)
+            .unwrap_or(0)
+    }
+
+    fn next_boundary(&self) -> usize {
+        let c = self.cursor();
+        self.prompt[c..]
+            .chars()
+            .next()
+            .map(|ch| c + ch.len_utf8())
+            .unwrap_or(self.prompt.len())
+    }
+
+    fn prev_word_boundary(&self) -> usize {
+        let mut idx = self.cursor();
+        for (i, ch) in self.prompt[..idx].char_indices().rev() {
+            if ch.is_whitespace() {
+                idx = i;
+            } else {
+                break;
+            }
+        }
+        for (i, ch) in self.prompt[..idx].char_indices().rev() {
+            if ch.is_whitespace() {
+                break;
+            }
+            idx = i;
+        }
+        idx
+    }
+
+    fn next_word_boundary(&self) -> usize {
+        let base = self.cursor();
+        let mut seen = false;
+        let mut end = self.prompt.len();
+        for (i, ch) in self.prompt[base..].char_indices() {
+            if ch.is_whitespace() {
+                if seen {
+                    end = base + i;
+                    break;
+                }
+            } else {
+                seen = true;
+            }
+        }
+        if !seen {
+            return self.prompt.len();
+        }
+        let mut idx = end;
+        for (i, ch) in self.prompt[end..].char_indices() {
+            if !ch.is_whitespace() {
+                idx = end + i;
+                break;
+            }
+        }
+        idx
+    }
+
+    /// Leaves history browsing (typing starts a fresh draft).
+    fn leave_history(&mut self) {
+        self.history_pos = None;
+    }
+
+    fn insert_char(&mut self, c: char) {
+        self.leave_history();
+        let at = self.cursor();
+        self.prompt.insert(at, c);
+        self.prompt_cursor = at + c.len_utf8();
+    }
+
+    fn backspace(&mut self) {
+        self.leave_history();
+        let at = self.cursor();
+        let prev = self.prev_boundary();
+        self.prompt.replace_range(prev..at, "");
+        self.prompt_cursor = prev;
+    }
+
+    fn delete_forward(&mut self) {
+        let at = self.cursor();
+        let next = self.next_boundary();
+        self.prompt.replace_range(at..next, "");
+        self.prompt_cursor = at;
+    }
+
+    fn delete_word_back(&mut self) {
+        self.leave_history();
+        let at = self.cursor();
+        let prev = self.prev_word_boundary();
+        self.prompt.replace_range(prev..at, "");
+        self.prompt_cursor = prev;
+    }
+
+    fn cursor_left(&mut self) {
+        self.prompt_cursor = self.prev_boundary();
+    }
+
+    fn cursor_right(&mut self) {
+        self.prompt_cursor = self.next_boundary();
+    }
+
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        match self.history_pos {
+            None => {
+                self.history_draft = std::mem::take(&mut self.prompt);
+                self.history_pos = Some(self.history.len() - 1);
+            }
+            Some(0) => return,
+            Some(i) => self.history_pos = Some(i - 1),
+        }
+        if let Some(i) = self.history_pos {
+            self.prompt = self.history[i].clone();
+            self.prompt_cursor = self.prompt.len();
+        }
+    }
+
+    fn history_next(&mut self) {
+        match self.history_pos {
+            None => {}
+            Some(i) if i + 1 < self.history.len() => {
+                self.history_pos = Some(i + 1);
+                self.prompt = self.history[i + 1].clone();
+                self.prompt_cursor = self.prompt.len();
+            }
+            Some(_) => {
+                self.history_pos = None;
+                self.prompt = std::mem::take(&mut self.history_draft);
+                self.prompt_cursor = self.prompt.len();
+            }
+        }
+    }
+
+    /// Stores a submitted prompt for Up/Down recall (consecutive duplicates
+    /// collapse so one message is not replayed twice).
+    fn remember_history(&mut self, text: &str) {
+        if text.trim().is_empty() || self.history.last().map(String::as_str) == Some(text) {
+            return;
+        }
+        self.history.push(text.to_string());
+        if self.history.len() > 200 {
+            self.history.remove(0);
         }
     }
 
@@ -527,28 +818,30 @@ impl App {
                 OpOutcome::None
             }
             Action::OpenJobs => {
-                self.overlay = Overlay::Jobs;
+                self.open_overlay(Overlay::Jobs);
                 OpOutcome::None
             }
             Action::OpenContext => {
-                self.overlay = Overlay::Context;
+                self.open_overlay(Overlay::Context);
                 OpOutcome::None
             }
             Action::OpenSessionTree => {
-                self.overlay = Overlay::SessionTree;
+                self.open_overlay(Overlay::SessionTree);
                 OpOutcome::None
             }
             Action::OpenPalette => {
-                self.overlay = Overlay::Palette;
+                self.open_overlay(Overlay::Palette);
                 self.palette_query.clear();
+                self.palette_cursor = 0;
                 OpOutcome::None
             }
             Action::OpenModelPicker => {
-                self.overlay = Overlay::ModelPicker;
+                self.open_overlay(Overlay::ModelPicker);
+                self.model_cursor = 0;
                 OpOutcome::None
             }
             Action::OpenConnect => {
-                self.overlay = Overlay::Connect;
+                self.open_overlay(Overlay::Connect);
                 self.connect = ConnectState::SelectProvider;
                 self.connect_cursor = 0;
                 OpOutcome::None
@@ -567,14 +860,14 @@ impl App {
             }
             Action::Cancel => {
                 if self.overlay != Overlay::None {
-                    self.overlay = Overlay::None;
+                    self.close_overlay();
                     OpOutcome::None
                 } else {
                     OpOutcome::Send(Op::Cancel)
                 }
             }
             Action::CloseOverlay => {
-                self.overlay = Overlay::None;
+                self.close_overlay();
                 OpOutcome::None
             }
             Action::JumpPane(n) => {
@@ -619,29 +912,91 @@ impl App {
                 OpOutcome::None
             }
             Action::Char(c) => {
-                if self.overlay == Overlay::Palette {
-                    self.palette_query.push(c);
-                } else {
-                    self.prompt.push(c);
+                match self.overlay {
+                    Overlay::Palette => {
+                        self.palette_query.push(c);
+                        self.palette_cursor = 0;
+                    }
+                    Overlay::None => self.insert_char(c),
+                    // Typing in a read-only overlay must not edit the hidden prompt.
+                    _ => {}
                 }
                 OpOutcome::None
             }
             Action::Backspace => {
-                if self.overlay == Overlay::Palette {
-                    self.palette_query.pop();
-                } else {
-                    self.prompt.pop();
+                match self.overlay {
+                    Overlay::Palette => {
+                        self.palette_query.pop();
+                        self.palette_cursor = 0;
+                    }
+                    Overlay::None => self.backspace(),
+                    _ => {}
                 }
                 OpOutcome::None
             }
+            Action::Delete if self.overlay == Overlay::None => {
+                self.delete_forward();
+                OpOutcome::None
+            }
+            Action::DeleteWordBack if self.overlay == Overlay::None => {
+                self.delete_word_back();
+                OpOutcome::None
+            }
+            Action::CursorLeft if self.overlay == Overlay::None => {
+                self.cursor_left();
+                OpOutcome::None
+            }
+            Action::CursorRight if self.overlay == Overlay::None => {
+                self.cursor_right();
+                OpOutcome::None
+            }
+            Action::CursorWordLeft if self.overlay == Overlay::None => {
+                self.prompt_cursor = self.prev_word_boundary();
+                OpOutcome::None
+            }
+            Action::CursorWordRight if self.overlay == Overlay::None => {
+                self.prompt_cursor = self.next_word_boundary();
+                OpOutcome::None
+            }
+            Action::CursorLeft
+            | Action::CursorRight
+            | Action::CursorWordLeft
+            | Action::CursorWordRight
+            | Action::Delete
+            | Action::DeleteWordBack => OpOutcome::None,
+            Action::Up => {
+                self.move_selection(-1);
+                OpOutcome::None
+            }
+            Action::Down => {
+                self.move_selection(1);
+                OpOutcome::None
+            }
+            Action::Home => {
+                self.jump_selection(false);
+                OpOutcome::None
+            }
+            Action::End => {
+                self.jump_selection(true);
+                OpOutcome::None
+            }
             Action::Submit if self.overlay == Overlay::Palette => {
-                // Run the best match; never forward palette text to the model.
-                let query = std::mem::take(&mut self.palette_query);
-                self.overlay = Overlay::None;
-                match crate::screens::palette::resolve(&query) {
+                // Run the highlighted match; never forward palette text to the model.
+                let action =
+                    crate::screens::palette::action_at(&self.palette_query, self.palette_cursor);
+                self.palette_query.clear();
+                self.palette_cursor = 0;
+                self.close_overlay();
+                match action {
                     Some(action) => self.handle_action(action),
                     None => OpOutcome::None,
                 }
+            }
+            // Enter in any other overlay dismisses it instead of sending the
+            // hidden prompt to the engine.
+            Action::Submit if self.overlay != Overlay::None => {
+                self.close_overlay();
+                OpOutcome::None
             }
             Action::Submit => {
                 // One turn at a time: keep the draft instead of dropping it.
@@ -652,7 +1007,11 @@ impl App {
                     return OpOutcome::None;
                 }
                 let text = std::mem::take(&mut self.prompt);
+                self.prompt_cursor = 0;
+                self.history_pos = None;
+                self.history_draft.clear();
                 if !text.trim().is_empty() {
+                    self.remember_history(&text);
                     self.transcript.push(TranscriptLine::User(text.clone()));
                     OpOutcome::Send(Op::SendUserMessage { text })
                 } else {
@@ -660,22 +1019,260 @@ impl App {
                 }
             }
             Action::ScrollUp => {
-                self.scroll = self.scroll.saturating_add(5);
+                if self.overlay != Overlay::None {
+                    self.page_selection(-5);
+                } else {
+                    self.scroll = self.scroll.saturating_add(5);
+                }
                 OpOutcome::None
             }
             Action::ScrollDown => {
-                self.scroll = self.scroll.saturating_sub(5);
+                if self.overlay != Overlay::None {
+                    self.page_selection(5);
+                } else {
+                    self.scroll = self.scroll.saturating_sub(5);
+                }
                 OpOutcome::None
             }
             Action::ScrollTop => {
-                self.scroll = u16::MAX;
+                if self.overlay != Overlay::None {
+                    self.jump_selection(false);
+                } else {
+                    self.scroll = u16::MAX;
+                }
                 OpOutcome::None
             }
             Action::ScrollEnd => {
-                self.scroll = 0;
+                if self.overlay != Overlay::None {
+                    self.jump_selection(true);
+                } else {
+                    self.scroll = 0;
+                }
                 OpOutcome::None
             }
             Action::None => OpOutcome::None,
+        }
+    }
+
+    /// Shows `overlay`, resetting list/scroll state.
+    fn open_overlay(&mut self, overlay: Overlay) {
+        self.overlay = overlay;
+        self.overlay_scroll = 0;
+    }
+
+    /// Closes the current overlay and forgets its scroll position.
+    fn close_overlay(&mut self) {
+        self.overlay = Overlay::None;
+        self.overlay_scroll = 0;
+        self.history_pos = None;
+    }
+
+    fn palette_len(&self) -> usize {
+        screens::palette::filtered(&self.palette_query).len()
+    }
+
+    fn model_len(&self) -> usize {
+        screens::model_picker::visible_indices(self).len()
+    }
+
+    /// Moves the highlighted row of the active list, or the prompt history.
+    fn move_selection(&mut self, delta: i32) {
+        match self.overlay {
+            Overlay::Palette => {
+                let n = self.palette_len();
+                self.palette_cursor = wrap_index(self.palette_cursor, n, delta);
+            }
+            Overlay::ModelPicker => {
+                let n = self.model_len();
+                self.model_cursor = wrap_index(self.model_cursor, n, delta);
+            }
+            Overlay::Connect => {
+                if matches!(self.connect, ConnectState::SelectProvider) {
+                    let n = screens::connect::catalogue().len();
+                    self.connect_cursor = wrap_index(self.connect_cursor, n, delta);
+                }
+            }
+            Overlay::Approval => {}
+            Overlay::None => match self.focus {
+                Focus::Prompt => {
+                    if delta < 0 {
+                        self.history_prev();
+                    } else {
+                        self.history_next();
+                    }
+                }
+                _ => {
+                    if delta < 0 {
+                        self.scroll = self.scroll.saturating_add(1);
+                    } else {
+                        self.scroll = self.scroll.saturating_sub(1);
+                    }
+                }
+            },
+            _ => {
+                if delta < 0 {
+                    self.overlay_scroll = self.overlay_scroll.saturating_sub((-delta) as u16);
+                } else {
+                    self.overlay_scroll = self.overlay_scroll.saturating_add(delta as u16);
+                }
+            }
+        }
+    }
+
+    /// PageUp/PageDown: scrollback pages on the main screen, list pages in an
+    /// overlay.
+    fn page_selection(&mut self, delta: i32) {
+        if self.overlay == Overlay::None {
+            if delta < 0 {
+                self.scroll = self.scroll.saturating_add((-delta) as u16);
+            } else {
+                self.scroll = self.scroll.saturating_sub(delta as u16);
+            }
+        } else {
+            self.move_selection(delta);
+        }
+    }
+
+    /// Home/End: jump to the first or last row (or the start/end of the prompt).
+    fn jump_selection(&mut self, to_end: bool) {
+        match self.overlay {
+            Overlay::Palette => {
+                let n = self.palette_len();
+                self.palette_cursor = if to_end { n.saturating_sub(1) } else { 0 };
+            }
+            Overlay::ModelPicker => {
+                let n = self.model_len();
+                self.model_cursor = if to_end { n.saturating_sub(1) } else { 0 };
+            }
+            Overlay::Connect => {
+                if matches!(self.connect, ConnectState::SelectProvider) {
+                    let n = screens::connect::catalogue().len();
+                    self.connect_cursor = if to_end { n.saturating_sub(1) } else { 0 };
+                }
+            }
+            Overlay::Approval => {}
+            Overlay::None => match self.focus {
+                Focus::Prompt => {
+                    self.prompt_cursor = if to_end { self.prompt.len() } else { 0 };
+                }
+                _ => {
+                    self.scroll = if to_end { 0 } else { u16::MAX };
+                }
+            },
+            _ => {
+                self.overlay_scroll = if to_end { 0 } else { u16::MAX };
+            }
+        }
+    }
+
+    /// Handles a mouse event, returning any op to forward.
+    ///
+    /// Left-click focuses the region under the pointer (and places the prompt
+    /// cursor); the wheel scrolls the transcript or moves the active list.
+    /// Clicking outside an open overlay dismisses it.
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> OpOutcome {
+        let pos = Position::new(mouse.column, mouse.row);
+        if self.overlay != Overlay::None {
+            return self.handle_overlay_mouse(mouse, pos);
+        }
+        let hit = self.hit.get();
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.scroll = self.scroll.saturating_add(3),
+            MouseEventKind::ScrollDown => self.scroll = self.scroll.saturating_sub(3),
+            MouseEventKind::Down(MouseButton::Left) => {
+                if inside(hit.prompt, pos) {
+                    self.focus = Focus::Prompt;
+                    self.set_cursor_from_click(mouse.column);
+                } else if inside(hit.transcript, pos) || inside(hit.dock, pos) {
+                    self.focus = Focus::Transcript;
+                } else if let Some(i) = self.pane_at(pos) {
+                    self.focus = Focus::Pane(i);
+                }
+            }
+            _ => {}
+        }
+        OpOutcome::None
+    }
+
+    fn handle_overlay_mouse(&mut self, mouse: MouseEvent, pos: Position) -> OpOutcome {
+        let hit = self.hit.get();
+        if !inside(hit.overlay, pos) {
+            // An approval gate must be answered with y/n, not dismissed by a
+            // stray click.
+            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+                && self.overlay != Overlay::Approval
+            {
+                self.close_overlay();
+            }
+            return OpOutcome::None;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.move_selection(-1),
+            MouseEventKind::ScrollDown => self.move_selection(1),
+            MouseEventKind::Down(MouseButton::Left) if inside(hit.overlay_list, pos) => {
+                let row = (pos.y - hit.overlay_list.y) as usize;
+                self.click_row(row);
+            }
+            _ => {}
+        }
+        OpOutcome::None
+    }
+
+    /// Selects `row` in whichever list the open overlay shows.
+    fn click_row(&mut self, row: usize) {
+        match self.overlay {
+            Overlay::Palette => {
+                if row < self.palette_len() {
+                    self.palette_cursor = row;
+                }
+            }
+            Overlay::ModelPicker => {
+                if row < self.model_len() {
+                    self.model_cursor = row;
+                }
+            }
+            Overlay::Connect
+                if matches!(self.connect, ConnectState::SelectProvider)
+                    && row < screens::connect::catalogue().len() =>
+            {
+                self.connect_cursor = row;
+            }
+            _ => {}
+        }
+    }
+
+    fn pane_at(&self, pos: Position) -> Option<usize> {
+        self.pane_hits()
+            .into_iter()
+            .find(|(_, rect)| inside(*rect, pos))
+            .map(|(index, _)| index)
+    }
+
+    /// Places the prompt cursor at the character nearest the clicked column.
+    fn set_cursor_from_click(&mut self, column: u16) {
+        let hit = self.hit.get();
+        if hit.prompt_inner.width == 0 {
+            return;
+        }
+        let prefix = crate::wrap::width(&format!("{} ", crate::theme::glyph::PROMPT)) as u16;
+        let col = column
+            .saturating_sub(hit.prompt_inner.x)
+            .saturating_add(self.prompt_scroll.get());
+        let target = col.saturating_sub(prefix) as usize;
+        let mut used = 0usize;
+        let mut at = 0usize;
+        for (i, ch) in self.prompt.char_indices() {
+            let w = ch.width().unwrap_or(0);
+            if used + w > target {
+                at = i;
+                break;
+            }
+            used += w;
+            at = i + ch.len_utf8();
+        }
+        self.prompt_cursor = at.min(self.prompt.len());
+        while !self.prompt.is_char_boundary(self.prompt_cursor) {
+            self.prompt_cursor -= 1;
         }
     }
 
@@ -683,17 +1280,22 @@ impl App {
     ///
     /// When the approval modal is open, `y` approves and `n` denies every
     /// pending request, closing the modal.
-    pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> OpOutcome {
+    pub fn handle_key(&mut self, key: KeyEvent) -> OpOutcome {
         // Windows reports a release event after every press. Acting on both
         // would insert each character twice and fire every hotkey twice.
-        if key.kind == crossterm::event::KeyEventKind::Release {
+        if key.kind == KeyEventKind::Release {
             return OpOutcome::None;
         }
         if self.overlay == Overlay::Approval {
             match key.code {
-                crossterm::event::KeyCode::Char('y') => return self.resolve_approvals(true),
-                crossterm::event::KeyCode::Char('n') => return self.resolve_approvals(false),
-                _ => {}
+                KeyCode::Char('y') => return self.resolve_approvals(true),
+                KeyCode::Char('n') => return self.resolve_approvals(false),
+                KeyCode::Esc => {
+                    self.close_overlay();
+                    return OpOutcome::None;
+                }
+                // Every other key is ignored: an approval needs y or n.
+                _ => return OpOutcome::None,
             }
         }
         if self.overlay == Overlay::Connect {
@@ -703,11 +1305,9 @@ impl App {
         let mut action = keymap::map(key, overlay_open);
         // Pane hotkeys (z x p [ ] 1-4) only apply in the swarm grid with an empty
         // prompt; everywhere else those keys are ordinary text.
-        let plain = !key.modifiers.intersects(
-            crossterm::event::KeyModifiers::CONTROL | crossterm::event::KeyModifiers::ALT,
-        );
+        let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         if plain && !(self.swarm && self.prompt.is_empty() && !overlay_open) {
-            if let crossterm::event::KeyCode::Char(c) = key.code {
+            if let KeyCode::Char(c) = key.code {
                 action = Action::Char(c);
             }
         }
@@ -720,8 +1320,7 @@ impl App {
     /// `EnterKey`. In `EnterKey`, printable chars append to the key buffer,
     /// Backspace pops, Enter emits [`Op::SetApiKey`] and closes the overlay,
     /// and Esc returns to `SelectProvider`. Esc in `SelectProvider` closes.
-    fn handle_connect_key(&mut self, key: crossterm::event::KeyEvent) -> OpOutcome {
-        use crossterm::event::KeyCode;
+    fn handle_connect_key(&mut self, key: KeyEvent) -> OpOutcome {
         let in_key = matches!(self.connect, ConnectState::EnterKey { .. });
         if key.code == KeyCode::Esc {
             if in_key {
@@ -844,6 +1443,13 @@ impl App {
     /// Renders the current screen into `frame`.
     pub fn render(&self, frame: &mut Frame) {
         let area = frame.area();
+        // Start every frame with a clean hit-test map; the screen renderers
+        // fill in the regions they actually draw.
+        self.hit.set(HitLayout {
+            area,
+            ..HitLayout::default()
+        });
+        self.clear_pane_hits();
         match self.overlay {
             Overlay::None => {
                 if self.swarm {
@@ -913,12 +1519,20 @@ impl App {
 
     /// Returns the panes to display, honoring zoom.
     pub fn visible_panes(&self) -> Vec<&Pane> {
+        self.visible_pane_indices()
+            .into_iter()
+            .filter_map(|i| self.panes.get(i))
+            .collect()
+    }
+
+    /// Indices (into `self.panes`) of the panes currently visible.
+    pub fn visible_pane_indices(&self) -> Vec<usize> {
         if let Some(i) = self.zoom {
-            if let Some(p) = self.panes.get(i) {
-                return vec![p];
+            if i < self.panes.len() {
+                return vec![i];
             }
         }
-        self.panes.iter().collect()
+        (0..self.panes.len()).collect()
     }
 
     /// Total number of running jobs.
@@ -943,6 +1557,25 @@ impl App {
             || !self.jobs.is_empty()
             || self.running_jobs() > 0
     }
+}
+
+/// Wraps `index` by `delta` within `len` rows (`len == 0` stays at 0).
+fn wrap_index(index: usize, len: usize, delta: i32) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let moved = index as i32 + delta;
+    moved.rem_euclid(len as i32) as usize
+}
+
+/// `true` when `pos` lies inside `rect`.
+fn inside(rect: Rect, pos: Position) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && pos.x >= rect.x
+        && pos.x < rect.x.saturating_add(rect.width)
+        && pos.y >= rect.y
+        && pos.y < rect.y.saturating_add(rect.height)
 }
 
 /// Short result label for a branch's most recent turn, used by the session

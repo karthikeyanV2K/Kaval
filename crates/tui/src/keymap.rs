@@ -47,15 +47,35 @@ pub enum Action {
     Submit,
     /// Backspace in the prompt.
     Backspace,
+    /// Delete the character under the cursor.
+    Delete,
+    /// Move the prompt cursor one character left.
+    CursorLeft,
+    /// Move the prompt cursor one character right.
+    CursorRight,
+    /// Move the prompt cursor one word left (Ctrl+Left).
+    CursorWordLeft,
+    /// Move the prompt cursor one word right (Ctrl+Right).
+    CursorWordRight,
+    /// Delete the word before the cursor (Ctrl+Backspace).
+    DeleteWordBack,
+    /// Move up: prompt history, a list selection, or scrollback.
+    Up,
+    /// Move down: prompt history, a list selection, or scrollback.
+    Down,
+    /// Jump to the start (prompt cursor, list top, scrollback top).
+    Home,
+    /// Jump to the end (prompt cursor, list bottom, live tail).
+    End,
     /// Close the top overlay (Esc when an overlay is open).
     CloseOverlay,
     /// Scroll the transcript back (PageUp).
     ScrollUp,
     /// Scroll the transcript forward (PageDown).
     ScrollDown,
-    /// Jump to the oldest line (Home).
+    /// Jump to the oldest line (Ctrl+Home).
     ScrollTop,
-    /// Return to following new output (End).
+    /// Return to following new output (Ctrl+End).
     ScrollEnd,
     /// No binding.
     None,
@@ -86,6 +106,15 @@ pub fn map(key: KeyEvent, overlay_open: bool) -> Action {
         return match key.code {
             KeyCode::Char('k') => Action::OpenPalette,
             KeyCode::Char('m') => Action::OpenModelPicker,
+            // Readline-style prompt editing.
+            KeyCode::Char('a') => Action::Home,
+            KeyCode::Char('e') => Action::End,
+            KeyCode::Left => Action::CursorWordLeft,
+            KeyCode::Right => Action::CursorWordRight,
+            KeyCode::Backspace => Action::DeleteWordBack,
+            // Keep a direct way to jump the transcript without Home/End.
+            KeyCode::Home => Action::ScrollTop,
+            KeyCode::End => Action::ScrollEnd,
             _ => Action::None,
         };
     }
@@ -93,8 +122,13 @@ pub fn map(key: KeyEvent, overlay_open: bool) -> Action {
     match key.code {
         KeyCode::PageUp => Action::ScrollUp,
         KeyCode::PageDown => Action::ScrollDown,
-        KeyCode::Home => Action::ScrollTop,
-        KeyCode::End => Action::ScrollEnd,
+        KeyCode::Left => Action::CursorLeft,
+        KeyCode::Right => Action::CursorRight,
+        KeyCode::Up => Action::Up,
+        KeyCode::Down => Action::Down,
+        KeyCode::Delete => Action::Delete,
+        KeyCode::Home => Action::Home,
+        KeyCode::End => Action::End,
         KeyCode::Esc => {
             if overlay_open {
                 Action::CloseOverlay

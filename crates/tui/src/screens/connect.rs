@@ -4,7 +4,7 @@
 //! cursor (`SelectProvider`) and a masked secret entry (`EnterKey`). Submitting
 //! the key emits [`kaval_protocol::Op::SetApiKey`] via the app key handler.
 
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
@@ -45,6 +45,13 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
         ConnectState::SelectProvider => render_select(app, frame, inner),
         ConnectState::EnterKey { provider, key } => render_enter(frame, inner, provider, key),
     }
+    app.set_overlay_hit(
+        inner,
+        Rect {
+            height: catalogue().len() as u16,
+            ..inner
+        },
+    );
 }
 
 /// Renders the provider catalogue with a cursor and per-provider key markers.
@@ -78,10 +85,10 @@ fn render_select(app: &crate::App, frame: &mut Frame, area: Rect) {
     )));
     frame.render_widget(Paragraph::new(lines), area);
 }
-
 /// Renders the masked API-key entry for `provider`.
 fn render_enter(frame: &mut Frame, area: Rect, provider: &str, key: &str) {
-    let masked = "*".repeat(key.chars().count());
+    let masked_len = key.chars().count();
+    let masked = "*".repeat(masked_len);
     let lines = vec![
         Line::from(Span::styled(
             format!("api key for {provider}:"),
@@ -96,4 +103,9 @@ fn render_enter(frame: &mut Frame, area: Rect, provider: &str, key: &str) {
         )),
     ];
     frame.render_widget(Paragraph::new(lines), area);
+    let x = area
+        .x
+        .saturating_add(masked_len as u16)
+        .min(area.x + area.width.saturating_sub(1));
+    frame.set_cursor_position(Position::new(x, area.y + 2));
 }

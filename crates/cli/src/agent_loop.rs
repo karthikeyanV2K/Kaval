@@ -20,26 +20,6 @@ use kaval_subagents::{PlanGate, Swarm};
 use kaval_tools::Registry as ToolsRegistry;
 use tracing::info;
 
-/// Handle to the agent loop for external control.
-#[derive(Clone)]
-pub struct AgentLoopHandle {
-    cancel_token: Arc<CancellationToken>,
-}
-
-impl AgentLoopHandle {
-    /// Cancel the current turn.
-    pub fn cancel(&self) {
-        self.cancel_token.cancel();
-    }
-}
-
-/// Result of a single turn.
-#[derive(Debug, Clone)]
-pub struct TurnResult {
-    pub events: Vec<Event>,
-    pub stop_reason: StopReason,
-}
-
 /// Main agent loop that orchestrates the LLM, tools, and state.
 pub struct AgentLoop {
     /// Tool registry
@@ -72,7 +52,7 @@ pub struct AgentLoop {
     messages: Vec<Message>,
     /// System prompt
     system_prompt: String,
-    /// Target model
+    /// Target model, sent with every provider request.
     model: String,
     /// Maximum tokens per request
     max_tokens: u32,
@@ -80,9 +60,11 @@ pub struct AgentLoop {
 
 impl AgentLoop {
     /// Create a new agent loop.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         tool_registry: ToolsRegistry,
         providers: Vec<Arc<dyn Provider>>,
+        model: impl Into<String>,
         event_log: EventLog,
         inspector: Inspector,
         budget: Budget,
@@ -110,15 +92,8 @@ impl AgentLoop {
             lock_table: LockTable::new(),
             messages: Vec::new(),
             system_prompt,
-            model: String::new(),
+            model: model.into(),
             max_tokens: 4096,
-        }
-    }
-
-    /// Get a handle to control the agent loop.
-    pub fn handle(&self) -> AgentLoopHandle {
-        AgentLoopHandle {
-            cancel_token: Arc::new(self.turn_cancel.clone()),
         }
     }
 
@@ -127,10 +102,19 @@ impl AgentLoop {
         self.turn_cancel.cancel();
     }
 
+    /// A cancellation token that stays valid across turns.
+    ///
+    /// Hosts that run a turn on an owned loop (the TUI keeps the loop inside
+    /// the in-flight future) hold one of these to keep `esc` working.
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.turn_cancel.clone()
+    }
+
     /// Execute a single turn with the given user input.
     pub async fn turn(&mut self, user_text: String) -> Result<Vec<Event>> {
-        // Reset turn cancellation
-        self.turn_cancel = CancellationToken::new();
+        // Reset turn cancellation. The token is stable rather than replaced so
+        // cancel handles taken before the turn started keep working.
+        self.turn_cancel.reset();
 
         // Add user message to conversation
         self.messages.push(Message::user(user_text.clone()));
@@ -222,6 +206,16 @@ impl AgentLoop {
         }
 
         Ok(all_events)
+    }
+
+    /// Take ownership for one turn, handing the loop back when it finishes.
+    ///
+    /// This is what lets a frontend keep the turn in flight without blocking
+    /// its own event loop: it owns the future, not a borrowed loop.
+    pub async fn into_turn(self, user_text: String) -> (Self, Result<Vec<Event>>) {
+        let mut this = self;
+        let result = this.turn(user_text).await;
+        (this, result)
     }
 
     /// Build the chat request for the provider.
@@ -321,9 +315,12 @@ impl AgentLoop {
         let core_registry = self.convert_tool_registry();
         let tool_outs = run_turn(calls, &core_registry, &self.lock_table, self.turn_cancel.clone()).await?;
 
-        // Process results
-        for (i, call_out) in tool_outs.iter().enumerate() {
-            let (call_id, call_name, call_args) = &call_infos[i];
+        // Process results. The scheduler returns one output per call in order;
+        // `get` keeps a missing slot from shifting results onto the wrong call.
+        for (i, (call_id, call_name, call_args)) in call_infos.iter().enumerate() {
+            let Some(call_out) = tool_outs.get(i) else {
+                continue;
+            };
 
             // Record tool started
             events.push(Event::ToolStarted {
@@ -331,23 +328,27 @@ impl AgentLoop {
                 name: call_name.clone(),
             });
 
-            // Add tool output to conversation
-            let tool_msg = Message {
-                role: ProviderRole::Tool,
-                content: call_out.output.clone(),
-                tool_calls: None,
+            // A failed tool must still answer its call, with the error text as
+            // the content, or the model never learns why the call failed.
+            let content = match &call_out.error {
+                Some(err) if call_out.output.is_empty() => format!("Error: {err}"),
+                Some(err) => format!("{}\n\nError: {err}", call_out.output),
+                None => call_out.output.clone(),
             };
-            self.messages.push(tool_msg);
+
+            // Add tool output to conversation, correlated with the call id
+            self.messages
+                .push(Message::tool(call_id.clone(), content.clone()));
 
             // Add to context
-            let tool_tokens = estimate_tokens(&call_out.output) as u64;
+            let tool_tokens = estimate_tokens(&content) as u64;
             let _tool_id = self.inspector.add(ContextKind::ToolOutput, tool_tokens);
             self.budget.record(tool_tokens);
 
             // Record tool finished
             events.push(Event::ToolFinished {
                 id: call_id.clone(),
-                output: call_out.output.clone(),
+                output: content.clone(),
             });
 
             // Run post-tool-use hooks

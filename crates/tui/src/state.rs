@@ -89,6 +89,14 @@ impl Job {
         }
     }
 
+    /// The bare process id when the job id carries one (`job-3846` -> `3846`).
+    ///
+    /// The dock and the job monitor show the pid the way the README mock-ups
+    /// do; a job whose id is not pid-shaped is shown as-is.
+    pub fn pid(&self) -> &str {
+        self.id.strip_prefix("job-").unwrap_or(&self.id)
+    }
+
     /// Returns a short state glyph + word, e.g. `running`.
     ///
     /// The spinner glyph is only shown while the job is [`JobState::Running`];

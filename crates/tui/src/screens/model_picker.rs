@@ -50,7 +50,11 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
             break;
         }
         rows_shown += 1;
-        lines.push(model_row(&app.models[i], row == selected));
+        lines.push(model_row(
+            &app.models[i],
+            row == selected,
+            !app.model.is_empty() && app.models[i].name == app.model,
+        ));
     }
     if visible.is_empty() {
         rows_shown = 1;
@@ -63,8 +67,9 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
     lines.push(Line::from(""));
     lines.push(hint_bar(&[
         ("↑↓", "move"),
-        ("enter", "use"),
+        ("enter", "select"),
         ("r", "refresh"),
+        ("k", "set key"),
         ("esc", "close"),
     ]));
     frame.render_widget(Paragraph::new(lines), inner);
@@ -99,7 +104,7 @@ fn providers_line(app: &crate::App) -> Line<'static> {
     Line::from(spans)
 }
 
-fn model_row(model: &ModelEntry, selected: bool) -> Line<'static> {
+fn model_row(model: &ModelEntry, selected: bool, current: bool) -> Line<'static> {
     let pointer = if selected {
         Span::styled(
             format!("{} ", theme::glyph::POINTER),
@@ -108,6 +113,16 @@ fn model_row(model: &ModelEntry, selected: bool) -> Line<'static> {
     } else {
         Span::raw("  ")
     };
+    // ◉ marks the model the session is using, ○ every other row; the pointer
+    // is the keyboard cursor and can sit on a row that is not current.
+    let marker = Span::styled(
+        format!("{} ", if current { "◉" } else { "○" }),
+        theme::fg(if current {
+            theme::accent()
+        } else {
+            theme::dim()
+        }),
+    );
     let dot = |on: bool| if on { "●" } else { "○" };
     let caps = format!(
         "tools {}  par {}  vis {}  think {}",
@@ -118,6 +133,7 @@ fn model_row(model: &ModelEntry, selected: bool) -> Line<'static> {
     );
     Line::from(vec![
         pointer,
+        marker,
         Span::styled(
             wrap::pad(&model.name, 20),
             if selected {

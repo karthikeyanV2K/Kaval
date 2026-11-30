@@ -263,18 +263,27 @@ fn render_compact_dock(app: &App, frame: &mut Frame, area: Rect) {
     if area.height == 0 {
         return;
     }
-    let timeline = timeline_bar(app.done_todos(), app.todos.len());
+    let timeline = if app.todos.is_empty() {
+        "no tasks".to_string()
+    } else {
+        format!(
+            "{} {}/{}",
+            screens::timeline(app.done_todos(), app.todos.len()),
+            app.done_todos(),
+            app.todos.len()
+        )
+    };
     let job = app
         .jobs
         .iter()
         .find(|j| matches!(j.state, kaval_protocol::JobState::Running));
     let job_str = job
-        .map(|j| format!("{} {}  {}", theme::spinner(app.tick), j.display_id(), j.command))
+        .map(|j| format!("{} {}  pid {}", theme::spinner(app.tick), j.command, j.pid()))
         .unwrap_or_else(|| "no jobs".to_string());
     let poll = match job {
         Some(j) => format!(
-            "polling {}  {:02}:{:02}",
-            j.display_id(),
+            "poll  pid {}  {:02}:{:02}",
+            j.pid(),
             j.age_secs / 60,
             j.age_secs % 60
         ),
@@ -328,6 +337,39 @@ fn dock_lines(app: &App, body_width: u16) -> Vec<Line<'static>> {
 fn dock_lines_fit(app: &App, body_width: u16, max_rows: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
+    // The jobs section is durable state (a running pid cannot be recovered
+    // from the transcript), so it outranks the timeline summary when the dock
+    // is short. At 80x24 the budget is six inner rows and the timeline is the
+    // one section that can be summarised elsewhere (the compact dock).
+    let tasks_need = if app.todos.is_empty() {
+        1
+    } else {
+        1 + app.todos.len()
+    };
+    let jobs_need = if app.jobs.is_empty() {
+        0
+    } else {
+        3 + app.jobs.len()
+    };
+    let timeline_fits = !app.todos.is_empty() && 1 + tasks_need + jobs_need <= max_rows;
+
+    // TIMELINE leads the dock so the whole turn's progress is one glance, the
+    // way README section 10.1 draws it.
+    if timeline_fits {
+        lines.push(Line::from(vec![
+            Span::styled("TIMELINE", theme::bold_fg(theme::accent())),
+            Span::styled(
+                format!(
+                    "  {}   {}/{}",
+                    screens::timeline(app.done_todos(), app.todos.len()),
+                    app.done_todos(),
+                    app.todos.len()
+                ),
+                theme::muted(),
+            ),
+        ]));
+    }
+
     if app.todos.is_empty() {
         lines.push(section("TASKS", "none yet"));
     } else {
@@ -359,6 +401,47 @@ fn dock_lines_fit(app: &App, body_width: u16, max_rows: usize) -> Vec<Line<'stat
                     },
                 ),
                 Span::styled(note, theme::muted()),
+            ]));
+        }
+    }
+
+    // ACTIVITY comes before JOBS in the README dock order, but it is the only
+    // section made of transient rows: it appears only while a tool actually
+    // runs, and only when the durable job section still fits below it.
+    let tool_running = app
+        .transcript
+        .iter()
+        .any(|l| matches!(l, TranscriptLine::ToolRunning { .. }));
+    let recent: Vec<&TranscriptLine> = app.transcript.iter().rev().take(3).rev().collect();
+    if tool_running
+        && !recent.is_empty()
+        && lines.len() + 2 + recent.len() + jobs_need <= max_rows
+    {
+        if !lines.is_empty() {
+            lines.push(rule(body_width));
+        }
+        lines.push(section("ACTIVITY", "recent"));
+        for entry in recent {
+            let (mark, color, text) = match entry {
+                TranscriptLine::ToolDone { name, detail } => {
+                    (glyph::DONE, theme::success(), format!("{name}  {detail}"))
+                }
+                TranscriptLine::ToolRunning { name, detail, .. } => (
+                    theme::spinner(app.tick),
+                    theme::accent(),
+                    format!("{name}  {detail}"),
+                ),
+                TranscriptLine::User(t) => (glyph::YOU, theme::accent(), t.clone()),
+                TranscriptLine::Assistant(t) => (glyph::AGENT, theme::accent(), t.clone()),
+                TranscriptLine::Plan(t) => (glyph::PLAN, theme::warning(), t.clone()),
+                TranscriptLine::Note(t) => (glyph::BULLET, theme::dim(), t.clone()),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {mark} "), theme::fg(color)),
+                Span::styled(
+                    wrap::one_line(&text, (body_width as usize).saturating_sub(4)),
+                    theme::muted(),
+                ),
             ]));
         }
     }
@@ -438,57 +521,8 @@ fn dock_lines_fit(app: &App, body_width: u16, max_rows: usize) -> Vec<Line<'stat
         }
     }
 
-    // Finished calls already appear in the transcript; the strip only earns
-    // its rows while a tool is actually running, and only when they are left
-    // over after the task list and the jobs.
-    let tool_running = app
-        .transcript
-        .iter()
-        .any(|l| matches!(l, TranscriptLine::ToolRunning { .. }));
-    if tool_running {
-        let recent: Vec<&TranscriptLine> = app.transcript.iter().rev().take(3).rev().collect();
-        if !recent.is_empty() && lines.len() + 2 + recent.len() <= max_rows {
-            if !lines.is_empty() {
-                lines.push(rule(body_width));
-            }
-            lines.push(section("ACTIVITY", "recent"));
-            for entry in recent {
-                let (mark, color, text) = match entry {
-                    TranscriptLine::ToolDone { name, detail } => {
-                        (glyph::DONE, theme::success(), format!("{name}  {detail}"))
-                    }
-                    TranscriptLine::ToolRunning { name, detail, .. } => (
-                        theme::spinner(app.tick),
-                        theme::accent(),
-                        format!("{name}  {detail}"),
-                    ),
-                    TranscriptLine::User(t) => (glyph::YOU, theme::accent(), t.clone()),
-                    TranscriptLine::Assistant(t) => (glyph::AGENT, theme::accent(), t.clone()),
-                    TranscriptLine::Plan(t) => (glyph::PLAN, theme::warning(), t.clone()),
-                    TranscriptLine::Note(t) => (glyph::BULLET, theme::dim(), t.clone()),
-                };
-                lines.push(Line::from(vec![
-                    Span::styled(format!(" {mark} "), theme::fg(color)),
-                    Span::styled(
-                        wrap::one_line(&text, (body_width as usize).saturating_sub(4)),
-                        theme::muted(),
-                    ),
-                ]));
-            }
-        }
-    }
-
     lines.truncate(max_rows);
     lines
-}
-
-fn timeline_bar(done: usize, total: usize) -> String {
-    let frac = if total == 0 {
-        0.0
-    } else {
-        done as f64 / total as f64
-    };
-    format!("{} {done}/{total}", theme::meter(frac, 5))
 }
 
 // ---------------------------------------------------------------------------

@@ -99,7 +99,7 @@ pub enum Event {
     /// is the bundled fallback or a stale cache rather than a live fetch.
     Models { models: Vec<ModelSummary>, stale: bool },
     /// A short message for the user that is not part of the assistant stream
-    /// (e.g. "stored the anthropic key", "fell back to the mock provider").
+    /// (e.g. "stored the anthropic key", "switched to the model you picked").
     Notice { text: String },
     /// The active provider and model changed (a key was stored, or a model
     /// was picked from the model list).

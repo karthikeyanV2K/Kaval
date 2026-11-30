@@ -79,6 +79,56 @@ pub fn count(n: usize, noun: &str) -> String {
     }
 }
 
+/// Timeline glyphs for task progress: `●──●──◐──○──○` for 2 of 5 done.
+///
+/// The half-filled mark is the task in flight, so a dock reads at a glance
+/// without counting cells. More than seven tasks are compressed to seven
+/// marks: past that the bar is wider than the dock line it sits on.
+pub fn timeline(done: usize, total: usize) -> String {
+    if total == 0 {
+        return String::new();
+    }
+    let shown = total.min(7);
+    let done = done.min(shown);
+    let mut out = String::new();
+    for i in 0..shown {
+        if i > 0 {
+            out.push_str("──");
+        }
+        out.push(if i < done {
+            '●'
+        } else if i == done {
+            '◐'
+        } else {
+            '○'
+        });
+    }
+    out
+}
+
+/// The three interaction modes with the active one highlighted, so the
+/// statusline shows what Tab cycles through instead of only the current mode.
+pub fn mode_segments(mode: Mode) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    for (i, candidate) in [Mode::Plan, Mode::Edit, Mode::Auto].into_iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" ▸ ", theme::fg(theme::border())));
+        }
+        if candidate == mode {
+            spans.push(Span::styled(
+                format!(" {} ", candidate.label()),
+                theme::soft_chip(mode_color(candidate)),
+            ));
+        } else {
+            spans.push(Span::styled(
+                format!(" {} ", candidate.label()),
+                theme::fg(theme::dim()),
+            ));
+        }
+    }
+    spans
+}
+
 /// Chip color for an interaction mode.
 pub fn mode_color(mode: Mode) -> theme::Color {
     match mode {
@@ -125,20 +175,40 @@ pub fn app_bar(app: &crate::App, width: u16) -> Line<'static> {
         app.provider.clone()
     };
 
-    let mut left = vec![
-        Span::styled(
-            format!(" {} kaval ", theme::glyph::AGENT),
-            theme::chip(theme::accent()),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            format!(" {} ", app.mode.label().to_uppercase()),
-            theme::soft_chip(mode_color(app.mode)),
-        ),
-        Span::raw("  "),
-        Span::styled(model, theme::bold_fg(theme::text())),
-        Span::styled(format!("  {provider}"), theme::muted()),
-    ];
+    let mut left = vec![Span::styled(
+        format!(" {} kaval ", theme::glyph::AGENT),
+        theme::chip(theme::accent()),
+    )];
+    // The working directory and branch are the first thing you check before
+    // running a tool, but they only fit on the 100-column layout the README
+    // draws. Below that the header drops them rather than clipping the meter.
+    if width >= 100 {
+        if !app.cwd.is_empty() {
+            // A deep checkout would push the meter off the 100-column bar; show
+            // the tail of the path instead, which is the part you recognise.
+            let mut cwd = app.cwd.clone();
+            if cwd.chars().count() > 24 {
+                let tail: String = cwd
+                    .chars()
+                    .rev()
+                    .take(20)
+                    .collect::<Vec<char>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                cwd = format!("…{tail}");
+            }
+            left.push(Span::styled(" ─ ", theme::fg(theme::border())));
+            left.push(Span::styled(cwd, theme::muted()));
+        }
+        if !app.branch.is_empty() {
+            left.push(Span::styled(" ─ ", theme::fg(theme::border())));
+            left.push(Span::styled(app.branch.clone(), theme::fg(theme::text())));
+        }
+    }
+    left.push(Span::styled("  ", theme::fg(theme::border())));
+    left.push(Span::styled(model, theme::bold_fg(theme::text())));
+    left.push(Span::styled(format!(" ({provider})"), theme::muted()));
     if app.busy {
         left.push(Span::styled(
             format!("  {} working", theme::spinner(app.tick)),

@@ -580,8 +580,8 @@ impl AgentLoop {
                 Ok(stream) => return self.consume_stream(stream, tx).await,
                 Err(e) => {
                     // Say it out loud when the chain falls through to another
-                    // provider, so a mock answer is never mistaken for the
-                    // real one.
+                    // provider, so a fallback answer is never mistaken for the
+                    // primary one.
                     if let Some(next) = self.providers.get(i + 1) {
                         let _ = tx
                             .send(Event::Notice {
@@ -599,7 +599,9 @@ impl AgentLoop {
             }
         }
         Err(last_err
-            .unwrap_or_else(|| kaval_providers::ProviderError::Unsupported("no provider available".into()))
+            .unwrap_or_else(|| kaval_providers::ProviderError::Unsupported(
+                "no provider configured — add an API key with /connect".into(),
+            ))
             .into())
     }
 

@@ -106,6 +106,10 @@ pub struct App {
     pub models_stale: bool,
     /// Pending approval queue.
     pub approvals: Vec<ApprovalRequest>,
+    /// Cursor row in the approval queue.
+    pub approval_cursor: usize,
+    /// One tick per pending approval; `y` approves exactly the ticked rows.
+    pub approval_checked: Vec<bool>,
     /// Budget/usage.
     pub budget: Budget,
     /// Active model name reported by the engine (empty until the first `Stats`).
@@ -170,6 +174,10 @@ pub struct App {
     pub scroll: u16,
     /// Provider the engine is configured with (shown in the app bar).
     pub provider: String,
+    /// Working directory shown in the app bar (set by the host).
+    pub cwd: String,
+    /// Current git branch shown in the app bar (set by the host).
+    pub branch: String,
     /// Whether a turn is currently running in the engine.
     pub busy: bool,
 }
@@ -197,6 +205,8 @@ impl App {
             model_filter: String::new(),
             models_stale: false,
             approvals: Vec::new(),
+            approval_cursor: 0,
+            approval_checked: Vec::new(),
             budget: Budget {
                 spent: 0.0,
                 cap: 0.0,
@@ -236,6 +246,8 @@ impl App {
             connect_cursor: 0,
             scroll: 0,
             provider: String::new(),
+            cwd: String::new(),
+            branch: String::new(),
             busy: false,
         }
     }
@@ -544,6 +556,10 @@ impl App {
                     risk: "workspace".to_string(),
                     diff: None,
                 });
+                // A new request arrives ticked: the safe default is to let
+                // the batch through, and the user unticks what they doubt.
+                self.approval_checked.push(true);
+                self.approval_cursor = self.approvals.len().saturating_sub(1);
                 self.overlay = Overlay::Approval;
                 if let Some(p) = self.panes.iter_mut().find(|p| p.state == AgentState::Running) {
                     p.state = AgentState::NeedsApproval;
@@ -1411,19 +1427,41 @@ impl App {
             return OpOutcome::None;
         }
         if self.overlay == Overlay::Approval {
-            match key.code {
-                KeyCode::Char('y') => return self.resolve_approvals(true),
-                KeyCode::Char('n') => return self.resolve_approvals(false),
+            return match key.code {
+                KeyCode::Char('y') => self.resolve_approvals(true, false),
+                KeyCode::Char('a') => self.resolve_approvals(true, true),
+                KeyCode::Char('n') => self.resolve_approvals(false, true),
+                KeyCode::Up => {
+                    self.approval_cursor = self.approval_cursor.saturating_sub(1);
+                    OpOutcome::None
+                }
+                KeyCode::Down => {
+                    if self.approval_cursor + 1 < self.approvals.len() {
+                        self.approval_cursor += 1;
+                    }
+                    OpOutcome::None
+                }
+                KeyCode::Char(' ') => {
+                    if let Some(ticked) = self.approval_checked.get_mut(self.approval_cursor) {
+                        *ticked = !*ticked;
+                    }
+                    OpOutcome::None
+                }
                 KeyCode::Esc => {
                     self.close_overlay();
-                    return OpOutcome::None;
+                    OpOutcome::None
                 }
-                // Every other key is ignored: an approval needs y or n.
-                _ => return OpOutcome::None,
-            }
+                // Every other key is ignored: an approval needs y/a/n/space.
+                _ => OpOutcome::None,
+            };
         }
         if self.overlay == Overlay::Connect {
             return self.handle_connect_key(key);
+        }
+        // In the model list, `k` goes straight to the key flow so a provider
+        // whose key expired can be fixed without leaving the picker.
+        if self.overlay == Overlay::ModelPicker && key.code == KeyCode::Char('k') {
+            return self.handle_action(Action::OpenConnect);
         }
         let overlay_open = self.overlay != Overlay::None;
         let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
@@ -1532,24 +1570,48 @@ impl App {
         }
     }
 
-    /// Approve or deny every pending approval, closing the modal.
+    /// Approves or denies the ticked approvals; `all` takes the whole queue.
     ///
     /// Returns one `Op::Approve` per affected request: a single `Send` when
-    /// only one is pending, otherwise `SendMany`.
-    fn resolve_approvals(&mut self, allow: bool) -> OpOutcome {
-        if self.approvals.is_empty() {
-            self.overlay = Overlay::None;
+    /// only one is pending, otherwise `SendMany`. Rows left unticked stay in
+    /// the queue and keep the modal open, so a batch can be split.
+    fn resolve_approvals(&mut self, allow: bool, all: bool) -> OpOutcome {
+        let ticked: Vec<usize> = self
+            .approval_checked
+            .iter()
+            .enumerate()
+            .filter(|(i, on)| **on && *i < self.approvals.len())
+            .map(|(i, _)| i)
+            .collect();
+        let mut chosen: Vec<usize> = if all || ticked.is_empty() {
+            (0..self.approvals.len()).collect()
+        } else {
+            ticked
+        };
+        if chosen.is_empty() {
+            self.close_overlay();
             return OpOutcome::None;
         }
-        let ops: Vec<Op> = self
-            .approvals
-            .drain(..)
-            .map(|a| Op::Approve { id: a.id, allow })
-            .collect();
-        self.overlay = Overlay::None;
-        for p in &mut self.panes {
-            if p.state == AgentState::NeedsApproval {
-                p.state = AgentState::Running;
+        chosen.sort_unstable();
+        chosen.dedup();
+        let mut ops = Vec::with_capacity(chosen.len());
+        for i in chosen.into_iter().rev() {
+            let request = self.approvals.remove(i);
+            self.approval_checked.remove(i);
+            ops.push(Op::Approve {
+                id: request.id,
+                allow,
+            });
+        }
+        ops.reverse();
+        self.approval_cursor = self.approval_cursor.min(self.approvals.len().saturating_sub(1));
+        // Anything still pending keeps the gate open for the next decision.
+        if self.approvals.is_empty() {
+            self.close_overlay();
+            for p in &mut self.panes {
+                if p.state == AgentState::NeedsApproval {
+                    p.state = AgentState::Running;
+                }
             }
         }
         if ops.len() == 1 {

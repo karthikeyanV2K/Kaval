@@ -11,7 +11,29 @@ use crate::theme;
 
 /// Renders the side-by-side diff overlay.
 pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
-    let title = format!("Diff  {}  +42 -7", app.diff_file);
+    // The title counts what the two sides actually hold instead of repeating
+    // the mock-up's numbers: a diff view that lies about its size is worse
+    // than one with no header at all.
+    let added = app
+        .diff_right
+        .iter()
+        .filter(|line| line.starts_with('+'))
+        .count();
+    let removed = app
+        .diff_left
+        .iter()
+        .filter(|line| line.starts_with('-'))
+        .count();
+    // Both panes carry the same `@@` markers, so count each side and take the
+    // larger: chaining them would report every hunk twice.
+    let hunk_count = |side: &[String]| side.iter().filter(|line| line.starts_with("@@")).count();
+    let hunks = hunk_count(&app.diff_left).max(hunk_count(&app.diff_right));
+    let hunk_label = if hunks == 1 {
+        "1 hunk".to_string()
+    } else {
+        format!("{hunks} hunks")
+    };
+    let title = format!("{}  +{added} −{removed}  {hunk_label}", app.diff_file);
     let inner = modal(frame, area, 92, 74, title);
     if inner.height == 0 {
         return;

@@ -76,6 +76,34 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
         )));
     }
     lines.push(Line::from(""));
+    // The output tail of the job in focus — the running one first, because
+    // that is the job the user opened this screen to watch.
+    if let Some(job) = app
+        .jobs
+        .iter()
+        .find(|j| j.is_running())
+        .or_else(|| app.jobs.first())
+    {
+        lines.push(screens::rule(inner.width));
+        lines.push(Line::from(vec![
+            Span::styled("─ output of ", theme::muted()),
+            Span::styled(job.pid().to_string(), theme::bold_fg(theme::accent())),
+            Span::styled(" ─", theme::muted()),
+        ]));
+        if job.output.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "(no output yet)",
+                theme::muted(),
+            )));
+        }
+        for line in job.output.iter().rev().take(4).rev() {
+            lines.push(Line::from(Span::styled(
+                wrap::truncate(line, inner.width as usize),
+                theme::muted(),
+            )));
+        }
+    }
+    lines.push(Line::from(""));
     lines.push(hint_bar(&[
         ("k", "kill"),
         ("l", "log"),

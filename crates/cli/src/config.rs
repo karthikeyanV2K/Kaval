@@ -17,7 +17,6 @@ pub enum ProviderConfig {
     Groq,
     /// A generic OpenAI-compatible endpoint (defaults to Groq's base URL).
     OpenAiCompatible,
-    Mock,
 }
 
 impl ProviderConfig {
@@ -29,14 +28,13 @@ impl ProviderConfig {
             Self::Gemini => "gemini",
             Self::Groq => "groq",
             Self::OpenAiCompatible => "openai-compatible",
-            Self::Mock => "mock",
         }
     }
 
     /// The discovery family for listing this provider's models, if it has one.
     ///
-    /// Providers without a public catalogue (generic compatible endpoints, the
-    /// mock) return `None`; the picker then shows just the configured model.
+    /// Providers without a public catalogue (generic compatible endpoints)
+    /// return `None`; the picker then shows just the configured model.
     pub fn model_kind(self) -> Option<kaval_providers::ProviderKind> {
         use kaval_providers::ProviderKind as K;
         match self {
@@ -44,7 +42,7 @@ impl ProviderConfig {
             Self::Anthropic => Some(K::Anthropic),
             Self::Gemini => Some(K::Gemini),
             Self::Groq => Some(K::Groq),
-            Self::OpenAiCompatible | Self::Mock => None,
+            Self::OpenAiCompatible => None,
         }
     }
 
@@ -56,7 +54,6 @@ impl ProviderConfig {
             "gemini" => Ok(Self::Gemini),
             "groq" => Ok(Self::Groq),
             "openai_compatible" | "openai-compatible" => Ok(Self::OpenAiCompatible),
-            "mock" => Ok(Self::Mock),
             _ => Err(anyhow::anyhow!("unknown provider: {}", s)),
         }
     }
@@ -69,7 +66,6 @@ impl ProviderConfig {
             ProviderConfig::Gemini => "gemini",
             ProviderConfig::Groq => "groq",
             ProviderConfig::OpenAiCompatible => "openai_compatible",
-            ProviderConfig::Mock => "mock",
         }
     }
 
@@ -81,7 +77,6 @@ impl ProviderConfig {
             ProviderConfig::Gemini => Some("GEMINI_API_KEY"),
             ProviderConfig::Groq => Some("GROQ_API_KEY"),
             ProviderConfig::OpenAiCompatible => Some("OPENAI_API_KEY"),
-            ProviderConfig::Mock => None,
         }
     }
 
@@ -95,7 +90,6 @@ impl ProviderConfig {
             ProviderConfig::Anthropic => "claude-3-5-sonnet",
             ProviderConfig::Gemini => "gemini-1.5-flash",
             ProviderConfig::Groq => "llama-3.3-70b-versatile",
-            ProviderConfig::Mock => "mock-model",
         }
     }
 }

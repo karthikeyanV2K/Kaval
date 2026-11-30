@@ -962,7 +962,6 @@ dependencies = [
  "kaval-core",
  "kaval-hooks",
  "kaval-jobs",
- "kaval-mock-llm",
  "kaval-protocol",
  "kaval-providers",
  "kaval-sandbox",
@@ -1032,10 +1031,6 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
 ]
-
-[[package]]
-name = "kaval-mock-llm"
-version = "0.1.0"
 
 [[package]]
 name = "kaval-protocol"

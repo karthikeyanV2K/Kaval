@@ -16,41 +16,11 @@ use crate::agent_loop::AgentLoop;
 use crate::config::ProviderConfig;
 use crate::format_job_completion;
 
-/// Wraps a provider so it reports a distinct id.
-///
-/// The mock speaks the OpenAI protocol, so the adapter reports "openai"; the
-/// wrapper renames it to "mock" so the fallback notice in the UI is clear.
-struct LabelledProvider {
-    id: &'static str,
-    inner: Arc<dyn Provider>,
-}
-
-#[async_trait::async_trait]
-impl Provider for LabelledProvider {
-    fn id(&self) -> &str {
-        self.id
-    }
-
-    async fn complete(
-        &self,
-        req: &kaval_providers::types::ChatRequest,
-    ) -> kaval_providers::Result<kaval_providers::types::ChatResponse> {
-        self.inner.complete(req).await
-    }
-
-    async fn stream(
-        &self,
-        req: &kaval_providers::types::ChatRequest,
-    ) -> kaval_providers::Result<kaval_providers::provider::EventStream> {
-        self.inner.stream(req).await
-    }
-}
-
 /// Build the provider chain for `provider`.
 ///
-/// `base_url`, when set, overrides the adapter's default endpoint. The mock is
-/// appended as a last-resort failover so a turn never hard-fails; the agent
-/// loop announces the fallback when it happens.
+/// `base_url`, when set, overrides the adapter's default endpoint. Every entry
+/// is a real provider: there is no built-in stand-in, so a failed request is
+/// reported as a failure rather than answered by a fake one.
 pub(crate) fn provider_chain(
     provider: &ProviderConfig,
     api_key: &str,
@@ -92,24 +62,6 @@ pub(crate) fn provider_chain(
                 .unwrap_or_else(|| "https://api.groq.com/openai/v1".to_string());
             providers.push(Arc::new(OpenAiChat::new(api_key).with_base_url(url)));
         }
-        ProviderConfig::Mock => {
-            providers.push(Arc::new(LabelledProvider {
-                id: "mock",
-                inner: Arc::new(
-                    OpenAiChat::unauthenticated().with_base_url("http://127.0.0.1:8787/v1"),
-                ),
-            }));
-        }
-    }
-
-    // Add the mock as a last-resort failover (if it is not the provider).
-    if !matches!(provider, ProviderConfig::Mock) {
-        providers.push(Arc::new(LabelledProvider {
-            id: "mock",
-            inner: Arc::new(
-                OpenAiChat::unauthenticated().with_base_url("http://127.0.0.1:8787/v1"),
-            ),
-        }));
     }
 
     Ok(providers)
@@ -436,7 +388,7 @@ fn apply_api_key(
 
     // Keep a model the user chose; otherwise take the provider's default.
     let model = match agent.model() {
-        "" | "mock-model" => config.default_model().to_string(),
+        "" => config.default_model().to_string(),
         current => current.to_string(),
     };
     agent.set_model(model.clone());
@@ -489,8 +441,9 @@ mod tests {
     /// The crate-wide lock for tests that move environment variables.
     use crate::ENV_LOCK;
 
-    /// Builds an agent loop that talks to the mock provider.
-    fn mock_agent(workspace: &std::path::Path) -> AgentLoop {
+    /// Builds an agent loop with no provider: the state a fresh launch is in
+    /// before any key is stored.
+    fn agent_without_provider(workspace: &std::path::Path) -> AgentLoop {
         let jobs = Arc::new(JobManager::new(workspace.join("jobs")));
         let log = EventLog::with_jsonl(workspace.join("session.jsonl")).expect("event log");
         let sandbox = kaval_sandbox::create_with(
@@ -498,10 +451,9 @@ mod tests {
             workspace.to_path_buf(),
             Vec::new(),
         );
-        let providers = provider_chain(&ProviderConfig::Mock, "", None).expect("mock chain");
         AgentLoop::new(
             ToolsRegistry::with_job_manager(jobs.clone()),
-            providers,
+            Vec::new(),
             log,
             Inspector::new(),
             Budget::new(10_000),
@@ -511,7 +463,7 @@ mod tests {
             PlanGate::new(),
             HookEngine::new(),
             workspace.to_path_buf(),
-            "mock-model".to_string(),
+            String::new(),
         )
     }
 
@@ -524,7 +476,7 @@ mod tests {
         std::env::set_var("KAVAL_VAULT_DIR", &dir);
         std::env::set_var("KAVAL_VAULT_NO_KEYRING", "1");
 
-        let mut agent = mock_agent(&dir);
+        let mut agent = agent_without_provider(&dir);
         let (tx, mut rx) = broadcast::channel(16);
         apply_api_key(
             &mut agent,
@@ -578,7 +530,7 @@ mod tests {
         std::env::set_var("KAVAL_VAULT_DIR", &dir);
         std::env::set_var("KAVAL_VAULT_NO_KEYRING", "1");
 
-        let mut agent = mock_agent(&dir);
+        let mut agent = agent_without_provider(&dir);
         let (tx, mut rx) = broadcast::channel(16);
         apply_api_key(
             &mut agent,
@@ -589,8 +541,11 @@ mod tests {
         );
 
         // The provider is untouched: no key, no switch.
-        assert_eq!(agent.providers()[0].id(), "mock");
-        assert_eq!(agent.model(), "mock-model");
+        assert!(
+            agent.providers().is_empty(),
+            "a rejected key must not add a provider"
+        );
+        assert!(agent.model().is_empty());
         assert!(matches!(rx.try_recv(), Ok(Event::Notice { .. })));
 
         std::env::remove_var("KAVAL_VAULT_DIR");

@@ -18,6 +18,50 @@ fn main_screen_renders_key_substrings() {
 }
 
 #[test]
+fn main_screen_shows_the_timeline_first_and_dock_order() {
+    let app = mock::main_app();
+    for width in [80u16, 100, 140] {
+        let out = render_to_string(&app, width, 40);
+        assert!(out.contains("TIMELINE"), "width {width}: missing timeline\n{out}");
+        assert!(
+            out.contains("●──◐──○"),
+            "width {width}: timeline glyphs do not show 1 of 3 done\n{out}"
+        );
+        // README section 10.1 dock order: TIMELINE, TASKS, ACTIVITY, JOBS, POLL.
+        let at = |needle: &str| {
+            out.find(needle)
+                .unwrap_or_else(|| panic!("width {width}: missing {needle}\n{out}"))
+        };
+        assert!(at("TIMELINE") < at("TASKS"), "width {width}\n{out}");
+        assert!(at("TASKS") < at("ACTIVITY"), "width {width}\n{out}");
+        assert!(at("ACTIVITY") < at("JOBS"), "width {width}\n{out}");
+        assert!(at("JOBS") < at("POLL"), "width {width}\n{out}");
+    }
+}
+
+#[test]
+fn main_screen_header_shows_cwd_and_branch_on_a_wide_terminal() {
+    let app = mock::main_app();
+    let out = render_to_string(&app, 100, 40);
+    assert!(out.contains("~/proj"), "missing cwd\n{out}");
+    assert!(out.contains("main"), "missing branch\n{out}");
+}
+
+#[test]
+fn statusline_lists_every_mode_with_the_active_one_chipped() {
+    let app = mock::main_app();
+    let out = render_to_string(&app, 100, 40);
+    let line = out
+        .lines()
+        .find(|l| l.contains("▸") && l.contains("auto"))
+        .expect("mode segments missing");
+    assert!(line.contains("plan"), "{line}");
+    assert!(line.contains("edit"), "{line}");
+    assert!(line.contains("ctx"), "{line}");
+    assert!(line.contains('$'), "{line}");
+}
+
+#[test]
 fn compact_dock_renders_two_row_status() {
     let app = mock::compact_app();
     for width in [80u16, 100, 140] {
@@ -143,6 +187,47 @@ fn multiline_tool_output_is_one_summary_row() {
     // However many lines the tool printed, it is a single transcript row.
     assert!(out.contains("first hit"), "{out}");
     assert_eq!(out.lines().filter(|l| l.contains("grep")).count(), 1, "{out}");
+}
+
+#[test]
+fn approval_modal_ticks_safe_rows_and_leaves_the_network_one() {
+    let app = mock::approval_app();
+    let out = render_to_string(&app, 100, 40);
+    assert!(out.contains("[✓]"), "missing ticked row\n{out}");
+    assert!(out.contains("[ ]"), "missing unticked row\n{out}");
+    assert!(out.contains("space"), "missing tick hint\n{out}");
+    assert!(out.contains("approve selected"), "missing approve hint\n{out}");
+}
+
+#[test]
+fn model_picker_marks_the_current_model() {
+    let app = mock::model_picker_app();
+    let out = render_to_string(&app, 100, 40);
+    assert_eq!(out.matches('◉').count(), 1, "exactly one current model\n{out}");
+    assert!(out.contains('○'), "other rows need the empty mark\n{out}");
+    assert!(out.contains("set key"), "missing key hint\n{out}");
+}
+
+#[test]
+fn diff_view_counts_its_own_hunks_instead_of_the_mock_numbers() {
+    let app = mock::diff_app();
+    let out = render_to_string(&app, 100, 40);
+    assert!(out.contains("src/auth.rs"), "missing file\n{out}");
+    assert!(out.contains("+2"), "missing added count\n{out}");
+    assert!(out.contains("−1"), "missing removed count\n{out}");
+    assert!(out.contains("1 hunk"), "missing hunk count\n{out}");
+}
+
+#[test]
+fn job_monitor_shows_the_output_tail() {
+    let app = mock::jobs_app();
+    let out = render_to_string(&app, 100, 40);
+    assert!(out.contains("output of"), "missing output heading\n{out}");
+    assert!(out.contains("3846"), "missing pid\n{out}");
+    assert!(
+        out.contains("parser::tests::empty"),
+        "missing job output\n{out}"
+    );
 }
 
 #[test]

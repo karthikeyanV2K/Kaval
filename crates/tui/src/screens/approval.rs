@@ -36,10 +36,23 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
         } else {
             theme::dim()
         };
+        // Ticked rows are what `y` approves; the cursor row is what Space
+        // toggles. The README mock-up shows two safe calls ticked and the
+        // network one left for the user to decide.
+        let ticked = app.approval_checked.get(i).copied().unwrap_or(true);
+        let cursor = i == app.approval_cursor;
         let mut spans = vec![
             Span::styled(
-                if i == 0 { " ☑ " } else { " ☐ " },
-                theme::fg(if i == 0 {
+                if cursor { " ▸ " } else { "   " },
+                theme::fg(if cursor {
+                    theme::accent()
+                } else {
+                    theme::border()
+                }),
+            ),
+            Span::styled(
+                if ticked { "[✓] " } else { "[ ] " },
+                theme::fg(if ticked {
                     theme::success()
                 } else {
                     theme::dim()
@@ -47,7 +60,11 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
             ),
             Span::styled(
                 wrap::pad(&action.tool, 12),
-                theme::bold_fg(theme::text()),
+                theme::bold_fg(if cursor {
+                    theme::accent()
+                } else {
+                    theme::text()
+                }),
             ),
             Span::raw(" "),
             Span::styled(
@@ -70,10 +87,12 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
 
     lines.push(Line::from(""));
     lines.push(hint_bar(&[
-        ("y", "approve"),
+        ("y", "approve selected"),
         ("a", "always"),
         ("n", "deny"),
+        ("space", "tick"),
         ("d", "diff"),
+        ("esc", "close"),
     ]));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }

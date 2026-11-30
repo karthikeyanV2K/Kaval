@@ -66,26 +66,29 @@ fn normal_line(app: &crate::App, width: u16) -> Line<'static> {
         app.budget.elapsed_secs / 60,
         app.budget.elapsed_secs % 60
     );
-    let left = vec![
-        Span::styled(
-            format!(" {} ", app.mode.label()),
-            theme::soft_chip(screens::mode_color(app.mode)),
-        ),
-        Span::styled("  │  ", theme::fg(theme::border())),
+    // README section 11 order: mode segments, context, spend, tokens, agents,
+    // jobs. The elapsed clock is the only extra and stays on the right edge.
+    let sep = || Span::styled("  │  ", theme::fg(theme::border()));
+    let mut left = vec![Span::raw(" ")];
+    left.extend(screens::mode_segments(app.mode));
+    left.extend([
+        sep(),
         Span::styled("ctx ", theme::muted()),
         Span::styled(theme::meter(ctx as f64 / 100.0, 6), theme::fg(theme::success())),
         Span::styled(format!(" {ctx}%"), theme::muted()),
-        Span::styled("  │  ", theme::fg(theme::border())),
-        Span::styled(format!("{} tok", crate::state::format_tokens(app.budget.tokens)), theme::muted()),
-        Span::styled("  │  ", theme::fg(theme::border())),
-        Span::styled(screens::count(app.panes.len(), "agent"), theme::muted()),
-        Span::styled("  │  ", theme::fg(theme::border())),
-        Span::styled(screens::count(app.running_jobs(), "job"), theme::muted()),
-    ];
-    let right = vec![
+        sep(),
         Span::styled(app.budget.money(), theme::fg(theme::text())),
-        Span::styled(format!("  {elapsed} "), theme::muted()),
-    ];
+        sep(),
+        Span::styled(
+            format!("{} tok", crate::state::format_tokens(app.budget.tokens)),
+            theme::muted(),
+        ),
+        sep(),
+        Span::styled(screens::count(app.panes.len(), "agent"), theme::muted()),
+        sep(),
+        Span::styled(screens::count(app.running_jobs(), "job"), theme::muted()),
+    ]);
+    let right = vec![Span::styled(format!("{elapsed} "), theme::muted())];
     screens::bar_line(left, right, width)
 }
 

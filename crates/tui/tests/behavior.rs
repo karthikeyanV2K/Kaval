@@ -798,6 +798,53 @@ fn approve_key_resolves_all_pending_with_send_many() {
 }
 
 #[test]
+fn unticking_a_row_leaves_it_pending_for_the_next_decision() {
+    let mut app = App::new();
+    app.handle_event(Event::ApprovalNeeded {
+        id: "a1".into(),
+        tool: "shell".into(),
+        summary: "one".into(),
+    });
+    app.handle_event(Event::ApprovalNeeded {
+        id: "a2".into(),
+        tool: "shell".into(),
+        summary: "two".into(),
+    });
+    // The cursor starts on the newest request; untick it, then approve only
+    // the rows that are still ticked.
+    app.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    let outcome = app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    match outcome {
+        OpOutcome::Send(Op::Approve { id, allow }) => {
+            assert_eq!(id, "a1");
+            assert!(allow);
+        }
+        other => panic!("expected Send(Approve a1), got {other:?}"),
+    }
+    assert_eq!(app.approvals.len(), 1, "the unticked row stays queued");
+    assert_eq!(app.approvals[0].id, "a2");
+    assert_eq!(app.overlay, Overlay::Approval);
+}
+
+#[test]
+fn always_approves_the_whole_queue_even_with_rows_unticked() {
+    let mut app = App::new();
+    app.handle_event(Event::ApprovalNeeded { id: "a1".into(), tool: "shell".into(), summary: "one".into() });
+    app.handle_event(Event::ApprovalNeeded { id: "a2".into(), tool: "shell".into(), summary: "two".into() });
+    app.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
+    let outcome = app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+    match outcome {
+        OpOutcome::SendMany(ops) => {
+            assert_eq!(ops.len(), 2);
+            assert!(ops.iter().all(|op| matches!(op, Op::Approve { allow: true, .. })));
+        }
+        other => panic!("expected SendMany, got {other:?}"),
+    }
+    assert!(app.approvals.is_empty());
+    assert_eq!(app.overlay, Overlay::None);
+}
+
+#[test]
 fn agent_tagged_text_delta_updates_only_that_pane() {
     use kaval_tui::state::RosterEntry;
     let mut app = App::new();

@@ -7,32 +7,29 @@ Ratatui TUI with split panes. Target: the things Claude Code does not give you
 budgets, verifier loops).
 
 Status: engine/UI split implemented over a channel-based Op/Event protocol, with
-a parallel scheduler, streaming events, approvals, a swarm grid, and an OS
-sandbox. Remaining gaps: real-provider live test pending, per-token streaming
-from real providers, and the phase 6+ items (context inspector, branching,
-replay, budgets). Rows marked (mine) are general knowledge, not verified against
-sources.
+a parallel scheduler, streaming events, approvals, a swarm grid, an OS sandbox,
+the context inspector, a session tree and budgets. Remaining gaps: a
+real-provider live test needs a stored key, per-token streaming from real
+providers is not wired, and phase 7 (gateway, billing, hosted agents) is not
+started. Rows marked (mine) are general knowledge, not verified against sources.
 
 ## Running
 
-`kaval` starts with no setup. With no config file it runs the bundled mock LLM
-(no API key), which it also starts in-process, so the TUI always opens:
-
-```sh
-cargo run -p kaval-cli
-```
-
-Point it at a real provider by storing a key once, then passing provider/model:
+`kaval` talks to a real provider; there is no mock or stand-in in the binary.
+Store a key once, then start the TUI:
 
 ```sh
 cargo run -p kaval-cli -- auth set anthropic sk-ant-...
-cargo run -p kaval-cli -- --provider anthropic --model claude-sonnet-4-5
+cargo run -p kaval-cli
 ```
 
 A key that is already in the vault is enough on its own: the next `kaval` picks
-that provider up by itself. You can also add a key from inside the TUI with
-**/connect** — the key is saved to the vault *and* the running session switches
-to that provider right away (the header shows the new provider and model).
+that provider up by itself. With nothing stored the TUI opens on the **/connect**
+screen — pick a provider, paste its key, and the live session switches to it.
+A `--headless` run has nobody to ask, so it exits with a hint to store a key.
+You can also add a key from inside the TUI with **/connect** — the key is saved
+to the vault *and* the running session switches to that provider right away
+(the header shows the new provider and model).
 
 Useful flags: `--headless --prompt "..."` for a one-shot run, `--config <path>`,
 `--api-key`, `--base-url`, `--sandbox-mode`, `--max-agents`, `--token-budget`.
@@ -95,7 +92,6 @@ crates/
   vault/       encrypted credential store (keyring + file fallback)
   hooks/       lifecycle hook dispatch
   worktrees/   git worktree creation and ownership
-  mock-llm/    test double for the provider API
 ```
 
 Layering rule: `protocol` depends on nothing; `core` depends on `protocol`;
@@ -267,7 +263,7 @@ Groq, Cerebras, Together, Fireworks, DeepSeek, Mistral, OpenCode Zen.
   with a cheap test call and cache the result.
 - Quirks layer: reasoning fields (`reasoning_content`, `think` tags); a
   tool-call-in-text fallback parser for weak models; a streaming-delta merge that
-  tolerates repeated call ids (the duplicate-row bug the mock server showed).
+  tolerates repeated call ids (the duplicate-row bug the test server showed).
 - Keys: encrypted key vault, per-provider 429 handling, automatic failover.
 
 Drawback: parallel tool calls behave differently per provider. The adapter must
@@ -333,7 +329,7 @@ correct IME cursor placement.
 
 | Phase | Deliver | Rough time |
 |---|---|---|
-| 0 | protocol crate, event log, mock LLM server, vt100 test harness | 1 wk |
+| 0 | protocol crate, event log, adapter test server, vt100 test harness | 1 wk |
 | 1 | Provider adapters (OpenAI-compat, Anthropic, Gemini), model fetch + capability probe | 2 wk |
 | 2 | Tool trait, parallel scheduler, lock table, shell, edit, grep, job manager | 3 wk |
 | 3 | Ratatui TUI with dock, timeline, approval modal | 2 wk |

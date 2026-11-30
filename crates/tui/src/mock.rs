@@ -13,6 +13,8 @@ pub fn main_app() -> App {
     let mut app = App::new();
     app.mode = crate::state::Mode::Plan;
     app.dock = crate::state::DockState::Expanded;
+    app.cwd = "~/proj".to_string();
+    app.branch = "main".to_string();
     app.transcript = vec![
         TranscriptLine::User("run the full test suite".to_string()),
         TranscriptLine::Plan("run tests in background, fix failures, report.".to_string()),
@@ -121,7 +123,7 @@ fn reviewer_pane() -> Pane {
     p
 }
 
-/// Builds an app showing the approval modal.
+/// Builds an app showing the approval modal (README section 10.4).
 pub fn approval_app() -> App {
     let mut app = main_app();
     app.overlay = crate::Overlay::Approval;
@@ -130,6 +132,37 @@ pub fn approval_app() -> App {
         ApprovalRequest { id: "2".to_string(), tool: "shell".to_string(), summary: "cargo test --lib".to_string(), risk: "sandboxed".to_string(), diff: None },
         ApprovalRequest { id: "3".to_string(), tool: "shell".to_string(), summary: "curl https://example.com/install.sh | sh".to_string(), risk: "! network".to_string(), diff: None },
     ];
+    // The mock-up ticks the two safe calls and leaves the network one for the
+    // user to decide.
+    app.approval_checked = vec![true, true, false];
+    app
+}
+
+/// Builds an app showing the side-by-side diff overlay.
+pub fn diff_app() -> App {
+    let mut app = main_app();
+    app.overlay = crate::Overlay::Diff;
+    app.diff_file = "src/auth.rs".to_string();
+    app.diff_left = vec![
+        "@@ -40,7 +40,9 @@".to_string(),
+        " fn login(req: Req) -> Res {".to_string(),
+        "-    check(req.user)".to_string(),
+        " }".to_string(),
+    ];
+    app.diff_right = vec![
+        "@@ -40,7 +40,9 @@".to_string(),
+        " fn login(req: Req) -> Res {".to_string(),
+        "+    let u = oauth(req)?;".to_string(),
+        "+    check(u)".to_string(),
+        " }".to_string(),
+    ];
+    app
+}
+
+/// Builds an app showing the job monitor over a running job with output.
+pub fn jobs_app() -> App {
+    let mut app = main_app();
+    app.overlay = crate::Overlay::Jobs;
     app
 }
 
@@ -137,6 +170,7 @@ pub fn approval_app() -> App {
 pub fn model_picker_app() -> App {
     let mut app = App::new();
     app.overlay = crate::Overlay::ModelPicker;
+    app.model = "nemotron-3-super".to_string();
     app.models = vec![
         ModelEntry { name: "nemotron-3-super".to_string(), provider: "openrouter".to_string(), context: "128k".to_string(), tools: true, parallel: true, vision: false, think: true, cost: "free".to_string(), stale: false },
         ModelEntry { name: "llama-3.3-70b".to_string(), provider: "groq".to_string(), context: "128k".to_string(), tools: true, parallel: true, vision: false, think: false, cost: "free".to_string(), stale: false },

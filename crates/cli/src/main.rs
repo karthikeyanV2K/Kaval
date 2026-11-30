@@ -45,7 +45,7 @@ struct Args {
     #[arg(long, env = "KAVAL_CONFIG")]
     config: Option<PathBuf>,
 
-    /// Override provider (openai_chat, anthropic, gemini, groq, openai_compatible, mock)
+    /// Override provider (openai_chat, anthropic, gemini, groq, openai_compatible)
     #[arg(long, env = "KAVAL_PROVIDER")]
     provider: Option<String>,
 
@@ -199,26 +199,27 @@ async fn main() -> anyhow::Result<()> {
         config.approval_timeout_secs = Some(t);
     }
 
-    // Resolve the provider/model. With nothing configured the CLI starts in
-    // mock mode, so a bare `kaval` opens the TUI with no API key or setup.
-    let (provider, model) = resolve_provider_and_model(config.provider, config.model.clone())?;
-    let api_key = if provider == ProviderConfig::Mock {
-        // The mock needs no credentials; start the bundled server if the port
-        // is free so the default launch can actually answer turns.
-        if kaval_mock_llm::spawn_if_free(kaval_mock_llm::DEFAULT_PORT) {
-            info!("started the bundled mock LLM on port {}", kaval_mock_llm::DEFAULT_PORT);
-        }
-        String::new()
-    } else {
-        resolve_api_key(config.api_key.as_deref(), &provider, config.api_key_env.as_deref())?
+    // Resolve the provider/model. A key saved earlier (in the TUI or with
+    // `kaval auth set`) makes that provider the default; with nothing
+    // configured at all there is no provider yet. The TUI still opens and asks
+    // for a key; a headless run has nobody to ask, so it stops with a hint.
+    let (provider, model) = resolve_provider_and_model(config.provider, config.model.clone());
+    if provider.is_none() && args.headless {
+        anyhow::bail!(
+            "no provider configured; store a key with `kaval auth set <provider> <key>` \
+             or set e.g. ANTHROPIC_API_KEY"
+        );
+    }
+    let api_key = match &provider {
+        Some(p) => resolve_api_key(config.api_key.as_deref(), p, config.api_key_env.as_deref())?,
+        None => String::new(),
     };
     // Without an explicit model, ask the provider which models this account
     // can use: the bundled default may have been retired or may be out of
     // reach for this key.
-    let model = if config.model.is_none() && provider != ProviderConfig::Mock {
-        config::pick_model(provider, &api_key, model).await
-    } else {
-        model
+    let model = match (&provider, config.model.is_none()) {
+        (Some(p), true) => config::pick_model(*p, &api_key, model).await,
+        _ => model,
     };
     let sandbox_mode = config.sandbox_mode.unwrap_or(config::SandboxModeConfig::WorkspaceWrite);
     // Sub-agents are opt-in (each one is a full provider call stream plus a git
@@ -229,8 +230,13 @@ async fn main() -> anyhow::Result<()> {
 
     info!("Starting kaval with provider={:?}, model={}, sandbox={:?}", provider, model, sandbox_mode);
 
-    // Create provider chain with failover
-    let provider_chain = engine::provider_chain(&provider, &api_key, config.base_url.as_deref())?;
+    // Create provider chain with failover. Without a provider yet the chain is
+    // empty: the first turn explains how to connect, and storing a key rebuilds
+    // the chain in place.
+    let provider_chain = match &provider {
+        Some(p) => engine::provider_chain(p, &api_key, config.base_url.as_deref())?,
+        None => Vec::new(),
+    };
 
     // Create sandbox
     let workspace = std::env::current_dir()?;
@@ -387,21 +393,77 @@ fn resolve_auth_secret(arg: Option<&str>) -> anyhow::Result<String> {
 /// Explicit configuration always wins. When no provider is configured the CLI
 /// looks in the vault: a provider that already has a key is used, so a key
 /// saved earlier (in the TUI or with `kaval auth set`) works on the next
-/// start. With nothing configured at all the CLI runs the bundled mock, which
-/// needs no API key, so the TUI is always reachable.
+/// start. With nothing configured at all the result is `None`, and the caller
+/// decides when to stop (headless) and how to ask for a key (TUI).
 fn resolve_provider_and_model(
     provider: Option<ProviderConfig>,
     model: Option<String>,
-) -> anyhow::Result<(ProviderConfig, String)> {
-    let provider = match provider {
-        Some(p) => p,
-        None => vault_provider().unwrap_or(ProviderConfig::Mock),
+) -> (Option<ProviderConfig>, String) {
+    let provider = provider.or_else(vault_provider);
+    let model = match (&provider, model) {
+        (_, Some(m)) => m,
+        (Some(p), None) => p.default_model().to_string(),
+        (None, None) => String::new(),
     };
-    let model = match model {
-        Some(m) => m,
-        None => provider.default_model().to_string(),
+    (provider, model)
+}
+
+/// The working directory as shown in the app bar, with `$HOME` collapsed to `~`.
+fn display_cwd() -> String {
+    let dir = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(_) => return String::new(),
     };
-    Ok((provider, model))
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        if let Ok(rest) = dir.strip_prefix(std::path::PathBuf::from(home)) {
+            let rest = rest.display().to_string();
+            return if rest.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~{}{}", std::path::MAIN_SEPARATOR, rest)
+            };
+        }
+    }
+    dir.display().to_string()
+}
+
+/// The current git branch, read from `.git/HEAD` (walking up, and following a
+/// worktree's `gitdir:` file). Empty outside a repository or on a detached
+/// HEAD, so the app bar simply omits it.
+fn current_git_branch() -> String {
+    let mut dir = match std::env::current_dir() {
+        Ok(dir) => dir,
+        Err(_) => return String::new(),
+    };
+    loop {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            return read_head(&dot_git.join("HEAD"));
+        }
+        if dot_git.is_file(){
+            if let Ok(text) = std::fs::read_to_string(&dot_git) {
+                if let Some(path) = text.trim().strip_prefix("gitdir:") {
+                    return read_head(&dir.join(path.trim()).join("HEAD"));
+                }
+            }
+            return String::new();
+        }
+        if !dir.pop() {
+            return String::new();
+        }
+    }
+}
+
+/// Parses a git `HEAD` file into a branch name, or `""` when detached.
+fn read_head(head: &std::path::Path) -> String {
+    std::fs::read_to_string(head)
+        .ok()
+        .and_then(|text| {
+            text.trim()
+                .strip_prefix("ref: refs/heads/")
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
 }
 
 /// The first provider in the vault that has a key stored.
@@ -439,11 +501,6 @@ fn resolve_api_key_with<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    // The mock accepts anything, including nothing.
-    if *provider == ProviderConfig::Mock {
-        return Ok(String::new());
-    }
-
     if let Some(key) = flag {
         if !key.is_empty() {
             return Ok(key.to_string());
@@ -703,6 +760,17 @@ fn refresh_models(
 ) {
     tokio::spawn(async move {
         let provider_name = provider.label().to_string();
+        // A key entered after startup lives in the vault, not in the string
+        // captured here: fall back to the stored one so discovery works on the
+        // session's first connection.
+        let api_key = if api_key.is_empty() {
+            kaval_vault::Vault::open()
+                .ok()
+                .and_then(|v| v.get(provider.id()).ok().flatten())
+                .unwrap_or_default()
+        } else {
+            api_key
+        };
         let (infos, fresh) = match provider.model_kind() {
             Some(kind) => {
                 kaval_providers::ModelLister::new()
@@ -767,8 +835,8 @@ fn dispatch(outcome: OpOutcome, engine: &engine::Engine, app: &mut App) {
 
 /// Everything the TUI needs to start.
 struct TuiOptions {
-    /// The provider the session talks to.
-    provider: ProviderConfig,
+    /// The provider the session talks to; `None` until a key is stored.
+    provider: Option<ProviderConfig>,
     /// The model the session talks to.
     model: String,
     /// A prompt to send as soon as the TUI opens.
@@ -815,12 +883,16 @@ async fn run_tui(
 
     // Fill the model picker without blocking startup: discovery runs on its
     // own task and falls back to the bundled list (marked stale) on failure.
-    refresh_models(
-        engine.events.clone(),
-        provider,
-        model.clone(),
-        api_key.clone(),
-    );
+    // With no provider yet there is nothing to list; the connect overlay comes
+    // first and discovery runs once a key arrives.
+    if let Some(provider) = provider {
+        refresh_models(
+            engine.events.clone(),
+            provider,
+            model.clone(),
+            api_key.clone(),
+        );
+    }
 
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
@@ -834,8 +906,26 @@ async fn run_tui(
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new();
-    app.provider = provider.label().to_string();
+    // The app bar shows where the turn will run and on which branch, the way
+    // the main-screen layout does; both are read once at startup.
+    app.cwd = display_cwd();
+    app.branch = current_git_branch();
     app.set_swarm_roster(&roster);
+    match provider {
+        Some(p) => app.provider = p.label().to_string(),
+        None => {
+            // Nothing is configured yet: open the connect overlay, so the first
+            // screen is the one that makes the agent usable rather than an
+            // empty chat that cannot answer.
+            app.overlay = kaval_tui::Overlay::Connect;
+            app.connect = kaval_tui::state::ConnectState::SelectProvider;
+            app.connect_cursor = 0;
+            let _ = engine.events.send(kaval_protocol::Event::Notice {
+                text: "no provider configured — press Enter on a provider, then paste its key"
+                    .to_string(),
+            });
+        }
+    }
 
     if let Some(prompt) = initial_prompt {
         app.transcript.push(kaval_tui::state::TranscriptLine::User(prompt.clone()));
@@ -1024,21 +1114,15 @@ mod tests {
     }
 
     #[test]
-    fn mock_provider_needs_no_api_key() {
-        let key = resolve_api_key_with(None, &ProviderConfig::Mock, None, |_| None).unwrap();
-        assert!(key.is_empty());
-    }
-
-    #[test]
-    fn unconfigured_launch_defaults_to_mock() {
+    fn unconfigured_launch_has_no_provider() {
         let _guard = ENV_LOCK.lock().unwrap();
         let dir = temp_vault_dir();
         std::env::set_var("KAVAL_VAULT_DIR", &dir);
         std::env::set_var("KAVAL_VAULT_NO_KEYRING", "1");
 
-        let (provider, model) = resolve_provider_and_model(None, None).unwrap();
-        assert_eq!(provider, ProviderConfig::Mock);
-        assert_eq!(model, "mock-model");
+        let (provider, model) = resolve_provider_and_model(None, None);
+        assert_eq!(provider, None, "nothing stored yet means no provider");
+        assert!(model.is_empty(), "no provider means no model yet");
 
         std::env::remove_var("KAVAL_VAULT_DIR");
         std::env::remove_var("KAVAL_VAULT_NO_KEYRING");
@@ -1051,11 +1135,8 @@ mod tests {
         std::env::set_var("KAVAL_VAULT_DIR", &dir);
         std::env::set_var("KAVAL_VAULT_NO_KEYRING", "1");
 
-        // No key yet: the mock keeps the TUI reachable.
-        assert_eq!(
-            resolve_provider_and_model(None, None).unwrap().0,
-            ProviderConfig::Mock
-        );
+        // No key yet: there is nothing to talk to, so the TUI asks for one.
+        assert_eq!(resolve_provider_and_model(None, None).0, None);
 
         kaval_vault::Vault::open()
             .unwrap()
@@ -1063,8 +1144,8 @@ mod tests {
             .unwrap();
 
         // The key in the vault is enough: the next launch talks to Anthropic.
-        let (provider, model) = resolve_provider_and_model(None, None).unwrap();
-        assert_eq!(provider, ProviderConfig::Anthropic);
+        let (provider, model) = resolve_provider_and_model(None, None);
+        assert_eq!(provider, Some(ProviderConfig::Anthropic));
         assert_eq!(model, ProviderConfig::Anthropic.default_model());
 
         std::env::remove_var("KAVAL_VAULT_DIR");
@@ -1074,15 +1155,13 @@ mod tests {
     #[test]
     fn configured_provider_model_are_respected() {
         let (provider, model) =
-            resolve_provider_and_model(Some(ProviderConfig::Anthropic), Some("claude-x".into()))
-                .unwrap();
-        assert_eq!(provider, ProviderConfig::Anthropic);
+            resolve_provider_and_model(Some(ProviderConfig::Anthropic), Some("claude-x".into()));
+        assert_eq!(provider, Some(ProviderConfig::Anthropic));
         assert_eq!(model, "claude-x");
 
         // Without an explicit model the provider's default is used.
-        let (provider, model) = resolve_provider_and_model(Some(ProviderConfig::Anthropic), None)
-            .unwrap();
-        assert_eq!(provider, ProviderConfig::Anthropic);
+        let (provider, model) = resolve_provider_and_model(Some(ProviderConfig::Anthropic), None);
+        assert_eq!(provider, Some(ProviderConfig::Anthropic));
         assert_eq!(model, ProviderConfig::Anthropic.default_model());
     }
 

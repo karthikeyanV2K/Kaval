@@ -41,10 +41,12 @@ by word, **Home/End** jump to the start/end, and **Delete** removes the
 character under the cursor. **↑/↓** recall submitted prompts (your draft comes
 back when you reach the bottom). **Enter** sends, **Esc** cancels the turn.
 
-**Ctrl+K** opens the command palette and **Ctrl+M** the model picker. In any
-list, **↑/↓** move the highlight and **Enter** runs the highlighted command or
-closes the dialog; **Esc** closes. Enter never sends a hidden prompt while a
-dialog is open.
+**Tab** changes the agent mode (plan → edit → auto) in the main view, and moves
+the pane focus in the swarm view. **/** on an empty prompt opens the command
+palette, the way opencode does: type the command name to filter, **↑/↓** move
+the highlight, **Enter** runs it. A command typed straight into the prompt
+(`/jobs`) runs the same way. **Ctrl+M** opens the model picker. In any list,
+**Esc** closes. Enter never sends a hidden prompt while a dialog is open.
 
 Mouse input works too: click the input line to focus it (the cursor lands at the
 clicked column), click the transcript or dock to focus them, click an agent pane
@@ -485,7 +487,7 @@ Columns come from the provider's model list plus a cached capability probe. A fa
  Enter switch   f fork here   d diff vs other   r rewind files + chat
 ```
 
-### 10. Command palette (Ctrl+K)
+### 10. Command palette (/)
 ```
 ┌ ❯ /mod_ ────────────────────────────────────────────────────┐
 │ /model     switch model                                     │
@@ -511,11 +513,11 @@ Columns come from the provider's model list plus a cached capability probe. A fa
 | Alt+J | Job monitor |
 | Alt+C | Context inspector |
 | Alt+B | Session tree |
-| Ctrl+K | Command palette |
+| / | Command palette (on an empty prompt) |
 | Ctrl+M | Model picker |
-| Tab | Focus next pane |
+| Tab | Mode: plan, edit, auto (main view) / focus next pane (swarm view) |
 | Esc | Cancel the turn (cancels the whole tool tree) |
-| Shift+Tab | Mode: plan, edit, auto |
+| Shift+Tab | Focus previous pane (swarm view) |
 
 ### 13. Drawbacks
 - More than 4 panes on a 100-column terminal is unreadable. Below 80 columns it falls back to single-pane tabs.

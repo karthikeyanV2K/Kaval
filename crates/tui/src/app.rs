@@ -1010,6 +1010,11 @@ impl App {
                 self.prompt_cursor = 0;
                 self.history_pos = None;
                 self.history_draft.clear();
+                // A command typed straight into the prompt (`/jobs`) runs like
+                // a palette entry instead of being sent to the model.
+                if let Some(action) = crate::screens::palette::exact(&text) {
+                    return self.handle_action(action);
+                }
                 if !text.trim().is_empty() {
                     self.remember_history(&text);
                     self.transcript.push(TranscriptLine::User(text.clone()));
@@ -1302,14 +1307,31 @@ impl App {
             return self.handle_connect_key(key);
         }
         let overlay_open = self.overlay != Overlay::None;
+        let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+        // `/` on an empty prompt opens the command palette, the way opencode
+        // does. With text already in the box it is an ordinary character, so
+        // paths like `src/main.rs` still work.
+        if plain
+            && self.overlay == Overlay::None
+            && self.prompt.is_empty()
+            && key.code == KeyCode::Char('/')
+        {
+            return self.handle_action(Action::OpenPalette);
+        }
+
         let mut action = keymap::map(key, overlay_open);
         // Pane hotkeys (z x p [ ] 1-4) only apply in the swarm grid with an empty
         // prompt; everywhere else those keys are ordinary text.
-        let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         if plain && !(self.swarm && self.prompt.is_empty() && !overlay_open) {
             if let KeyCode::Char(c) = key.code {
                 action = Action::Char(c);
             }
+        }
+        // Tab changes the agent mode in the main view; in the swarm view it
+        // moves the pane focus instead.
+        if key.code == KeyCode::Tab && self.overlay == Overlay::None && !self.swarm {
+            action = Action::CycleMode;
         }
         self.handle_action(action)
     }

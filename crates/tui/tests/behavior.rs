@@ -119,7 +119,7 @@ fn up_and_down_recall_submitted_prompts() {
 #[test]
 fn palette_arrows_choose_the_command_that_enter_runs() {
     let mut app = App::new();
-    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
     assert_eq!(app.overlay, Overlay::Palette);
     // Empty query lists /model first; Down moves to /jobs (index 4).
     for _ in 0..4 {
@@ -371,12 +371,64 @@ fn shift_tab_cycles_mode_when_no_overlay() {
 }
 
 #[test]
-fn ctrl_k_opens_palette_and_esc_closes() {
+fn slash_opens_palette_and_esc_closes() {
     let mut app = App::new();
-    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
     assert_eq!(app.overlay, Overlay::Palette);
     app.handle_key(key(KeyCode::Esc, KeyModifiers::NONE));
     assert_eq!(app.overlay, Overlay::None);
+}
+
+#[test]
+fn ctrl_k_no_longer_opens_the_palette() {
+    let mut app = App::new();
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    assert_eq!(app.overlay, Overlay::None);
+}
+
+#[test]
+fn slash_inside_a_draft_is_ordinary_text() {
+    let mut app = App::new();
+    app.handle_key(key(KeyCode::Char('a'), KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::None, "the palette stays closed");
+    assert_eq!(app.prompt, "a/", "the slash goes into the prompt");
+}
+
+#[test]
+fn a_slash_command_typed_in_the_prompt_runs_on_enter() {
+    let mut app = App::new();
+    for c in "/jobs".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    // The first slash opens the palette; the rest filters it.
+    assert_eq!(app.overlay, Overlay::Palette);
+    assert_eq!(app.palette_query, "jobs");
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::Jobs);
+}
+
+#[test]
+fn tab_cycles_the_agent_mode_in_the_main_view() {
+    let mut app = App::new();
+    assert_eq!(app.mode, kaval_tui::state::Mode::Plan);
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.mode, kaval_tui::state::Mode::Edit);
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.mode, kaval_tui::state::Mode::Auto);
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.mode, kaval_tui::state::Mode::Plan);
+}
+
+#[test]
+fn tab_moves_the_pane_focus_in_the_swarm_view() {
+    let mut app = App::new();
+    app.panes.push(kaval_tui::state::Pane::new("a"));
+    app.panes.push(kaval_tui::state::Pane::new("b"));
+    app.swarm = true;
+    let before = app.mode;
+    app.handle_key(key(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.mode, before, "the mode does not change in the swarm view");
 }
 
 #[test]
@@ -682,9 +734,9 @@ fn agent_tagged_text_delta_updates_only_that_pane() {
 #[test]
 fn palette_connect_command_opens_connect_overlay() {
     let mut app = App::new();
-    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    app.handle_key(key(KeyCode::Char('/'), KeyModifiers::NONE));
     assert_eq!(app.overlay, Overlay::Palette);
-    for c in "/connect".chars() {
+    for c in "connect".chars() {
         app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE));
     }
     app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));

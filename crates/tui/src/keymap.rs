@@ -15,17 +15,17 @@ pub enum Action {
     OpenContext,
     /// Open the session tree (Alt+B).
     OpenSessionTree,
-    /// Open the command palette (Ctrl+K).
+    /// Open the command palette (the `/` key on an empty prompt).
     OpenPalette,
     /// Open the model picker (Ctrl+M).
     OpenModelPicker,
     /// Open the provider-connection (API key) overlay (`/connect`).
     OpenConnect,
-    /// Focus next pane (Tab).
+    /// Focus next pane (Tab in the swarm view).
     FocusNext,
-    /// Focus previous pane (Shift+Tab) when not changing mode.
+    /// Focus previous pane (Shift+Tab in the swarm view).
     FocusPrev,
-    /// Cycle mode plan -> edit -> auto (Shift+Tab in main).
+    /// Cycle mode plan -> edit -> auto (Tab in the main view).
     CycleMode,
     /// Cancel the turn (Esc).
     Cancel,
@@ -84,6 +84,8 @@ pub enum Action {
 /// Translates a [`KeyEvent`] into an [`Action`].
 ///
 /// `overlay_open` changes Esc/Tab/Shift+Tab handling so overlays capture input.
+/// The app resolves the remaining context-sensitive cases (Tab changes the
+/// agent mode in the main view but moves pane focus in the swarm view).
 pub fn map(key: KeyEvent, overlay_open: bool) -> Action {
     let mods = key.modifiers;
     let alt = mods.contains(KeyModifiers::ALT);
@@ -104,7 +106,6 @@ pub fn map(key: KeyEvent, overlay_open: bool) -> Action {
     }
     if ctrl {
         return match key.code {
-            KeyCode::Char('k') => Action::OpenPalette,
             KeyCode::Char('m') => Action::OpenModelPicker,
             // Readline-style prompt editing.
             KeyCode::Char('a') => Action::Home,

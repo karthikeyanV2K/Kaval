@@ -47,6 +47,7 @@ pub fn action_for(cmd: &Cmd) -> crate::keymap::Action {
     use crate::keymap::Action;
     match cmd.name {
         "/model" | "/models" => Action::OpenModelPicker,
+        "/mode" => Action::CycleMode,
         "/monitor" => Action::CycleDock,
         "/jobs" => Action::OpenJobs,
         "/agents" => Action::ToggleSwarm,
@@ -55,6 +56,22 @@ pub fn action_for(cmd: &Cmd) -> crate::keymap::Action {
         "/connect" => Action::OpenConnect,
         _ => Action::None,
     }
+}
+
+/// The action for an exact command name (e.g. `/jobs`).
+///
+/// Returns `None` when `query` is not a command, so a message that merely
+/// starts with `/` (a path, say) is still sent to the model.
+pub fn exact(query: &str) -> Option<crate::keymap::Action> {
+    let q = query.trim().to_lowercase();
+    let q = q.strip_prefix('/').unwrap_or(&q);
+    if q.is_empty() {
+        return None;
+    }
+    COMMANDS
+        .iter()
+        .find(|c| c.name.trim_start_matches('/') == q)
+        .map(action_for)
 }
 
 /// The action for the best match of `query` (exact command name wins).
@@ -80,11 +97,12 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
         return;
     }
 
+    // The palette is entered with `/`, so the query line keeps that prefix
+    // visible: it reads like the opencode command popup.
+    let prefix_text = "/ ";
+    let prefix_w = wrap::width(prefix_text);
     let query = Line::from(vec![
-        Span::styled(
-            format!("{} ", glyph::PROMPT),
-            theme::bold_fg(theme::accent()),
-        ),
+        Span::styled(prefix_text, theme::bold_fg(theme::accent())),
         Span::styled(
             if app.palette_query.is_empty() {
                 "type a command".to_string()
@@ -106,10 +124,9 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
         },
     );
     // Put the real terminal cursor after the query so typing is visible.
-    let prefix = wrap::width(&format!("{} ", glyph::PROMPT));
     let x = inner
         .x
-        .saturating_add((prefix + wrap::width(&app.palette_query)) as u16)
+        .saturating_add((prefix_w + wrap::width(&app.palette_query)) as u16)
         .min(inner.x + inner.width.saturating_sub(1));
     frame.set_cursor_position(Position::new(x, inner.y));
 

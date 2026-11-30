@@ -121,9 +121,9 @@ fn render_welcome(frame: &mut Frame, area: Rect) {
         Line::from(""),
         hint_bar(&[
             ("enter", "send"),
-            ("shift+tab", "mode"),
+            ("tab", "mode"),
             ("alt+t", "dock"),
-            ("ctrl+k", "commands"),
+            ("/", "commands"),
         ]),
     ];
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), popup);

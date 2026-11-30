@@ -34,10 +34,10 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
             hint_bar(&[
                 ("enter", "send"),
                 ("esc", "cancel"),
-                ("shift+tab", "mode"),
+                ("tab", "mode"),
                 ("alt+t", "dock"),
                 ("alt+a", "agents"),
-                ("ctrl+k", "commands"),
+                ("/", "commands"),
                 ("ctrl+c", "quit"),
             ])
         } else if area.width >= 92 {
@@ -45,7 +45,7 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
                 ("enter", "send"),
                 ("esc", "cancel"),
                 ("alt+t", "dock"),
-                ("ctrl+k", "commands"),
+                ("/", "commands"),
             ])
         } else {
             hint_bar(&[("enter", "send"), ("esc", "cancel"), ("alt+t", "dock")])

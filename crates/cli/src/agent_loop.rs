@@ -96,7 +96,7 @@ pub struct AgentLoop {
     messages: Vec<Message>,
     /// System prompt
     system_prompt: String,
-    /// Target model
+    /// Target model, sent with every provider request.
     model: String,
     /// Maximum tokens per request
     max_tokens: u32,

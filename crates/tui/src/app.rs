@@ -91,8 +91,6 @@ pub struct App {
     pub zoom: Option<usize>,
     /// Prompt input buffer.
     pub prompt: String,
-    /// Lines scrolled up from the bottom of the transcript (0 = following).
-    pub scroll_back: u16,
     /// Spinner tick counter (advanced by [`App::tick`]).
     pub tick: u64,
     /// Current diff file label.
@@ -113,6 +111,14 @@ pub struct App {
     pub connect: ConnectState,
     /// Cursor index into the provider catalogue (SelectProvider stage).
     pub connect_cursor: usize,
+    /// Transcript scrollback offset in visual lines from the bottom.
+    ///
+    /// `0` means "follow": the newest output stays in view as it arrives.
+    pub scroll: u16,
+    /// Provider the engine is configured with (shown in the app bar).
+    pub provider: String,
+    /// Whether a turn is currently running in the engine.
+    pub busy: bool,
 }
 
 impl Default for App {
@@ -154,7 +160,6 @@ impl App {
             preset: GridPreset::TwoCol,
             zoom: None,
             prompt: String::new(),
-            scroll_back: 0,
             tick: 0,
             diff_file: String::new(),
             diff_left: Vec::new(),
@@ -165,11 +170,16 @@ impl App {
             providers: Vec::new(),
             connect: ConnectState::SelectProvider,
             connect_cursor: 0,
+            scroll: 0,
+            provider: String::new(),
+            busy: false,
         }
     }
 
     /// Handles a protocol [`Event`], folding it into state.
     pub fn handle_event(&mut self, event: Event) {
+        // New output pulls the viewport back to the tail.
+        self.scroll = 0;
         match event {
             Event::TextDelta { text } => {
                 self.push_assistant_delta(&text);
@@ -240,7 +250,32 @@ impl App {
             Event::Providers { providers } => {
                 self.providers = providers;
             }
+            Event::Models { models, stale } => {
+                self.apply_models(models, stale);
+            }
         }
+    }
+
+    /// Replaces the model-picker list with the engine's snapshot.
+    fn apply_models(&mut self, models: Vec<kaval_protocol::ModelSummary>, stale: bool) {
+        self.models = models
+            .into_iter()
+            .map(|m| crate::state::ModelEntry {
+                name: m.id,
+                provider: m.provider,
+                context: m
+                    .context_window
+                    .map(|c| crate::state::format_tokens(u64::from(c)))
+                    .unwrap_or_else(|| "?".to_string()),
+                tools: m.tools,
+                parallel: m.parallel,
+                vision: m.vision,
+                think: m.reasoning,
+                cost: m.cost,
+                stale,
+            })
+            .collect();
+        self.models_stale = stale;
     }
 
     /// Folds an [`Event::Stats`] snapshot into the header/budget state.
@@ -335,6 +370,9 @@ impl App {
             Event::Agent { .. } => unreachable!("nested agent handled above"),
             Event::Providers { providers } => {
                 self.providers = providers;
+            }
+            Event::Models { models, stale } => {
+                self.apply_models(models, stale);
             }
         }
         true
@@ -486,18 +524,6 @@ impl App {
                 }
                 OpOutcome::None
             }
-            Action::ScrollUp => {
-                self.scroll_back = self.scroll_back.saturating_add(10);
-                OpOutcome::None
-            }
-            Action::ScrollDown => {
-                self.scroll_back = self.scroll_back.saturating_sub(10);
-                OpOutcome::None
-            }
-            Action::ScrollEnd => {
-                self.scroll_back = 0;
-                OpOutcome::None
-            }
             Action::Char(c) => {
                 if self.overlay == Overlay::Palette {
                     self.palette_query.push(c);
@@ -524,14 +550,36 @@ impl App {
                 }
             }
             Action::Submit => {
+                // One turn at a time: keep the draft instead of dropping it.
+                if self.busy {
+                    self.transcript.push(TranscriptLine::Note(
+                        "still working — esc cancels the current turn".to_string(),
+                    ));
+                    return OpOutcome::None;
+                }
                 let text = std::mem::take(&mut self.prompt);
-                self.scroll_back = 0;
                 if !text.trim().is_empty() {
                     self.transcript.push(TranscriptLine::User(text.clone()));
                     OpOutcome::Send(Op::SendUserMessage { text })
                 } else {
                     OpOutcome::None
                 }
+            }
+            Action::ScrollUp => {
+                self.scroll = self.scroll.saturating_add(5);
+                OpOutcome::None
+            }
+            Action::ScrollDown => {
+                self.scroll = self.scroll.saturating_sub(5);
+                OpOutcome::None
+            }
+            Action::ScrollTop => {
+                self.scroll = u16::MAX;
+                OpOutcome::None
+            }
+            Action::ScrollEnd => {
+                self.scroll = 0;
+                OpOutcome::None
             }
             Action::None => OpOutcome::None,
         }

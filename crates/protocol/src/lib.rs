@@ -68,6 +68,24 @@ pub enum Event {
     },
     /// Available providers and whether each has a key configured.
     Providers { providers: Vec<ProviderInfo> },
+    /// Models offered by the active provider. `stale` is true when the list
+    /// is the bundled fallback or a stale cache rather than a live fetch.
+    Models { models: Vec<ModelSummary>, stale: bool },
+}
+
+/// A model as shown in the picker.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelSummary {
+    pub id: String,
+    pub provider: String,
+    /// Context window in tokens, if known.
+    pub context_window: Option<u32>,
+    pub tools: bool,
+    pub parallel: bool,
+    pub vision: bool,
+    pub reasoning: bool,
+    /// Price band label: `free`, `$`, `$$`, `$$$`.
+    pub cost: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

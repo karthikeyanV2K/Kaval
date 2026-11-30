@@ -1,37 +1,89 @@
-//! Job monitor (README section 7).
+//! Job monitor: a modal table of background processes.
 
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
+use crate::screens::{self, hint_bar, modal};
 use crate::theme;
+use crate::wrap;
 
 /// Renders the full-screen job monitor.
 pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
-    let block = crate::screens::titled_block(" Jobs ");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = modal(frame, area, 92, 70, "Jobs");
+    if inner.height == 0 {
+        return;
+    }
 
-    let mut lines: Vec<Line> = vec![Line::from(Span::styled(
-        "id       command                 state        age     owner      exit",
-        theme::fg(theme::dim()),
-    ))];
-    for j in &app.jobs {
-        let exit = j.exit_code().map(|c| c.to_string()).unwrap_or_else(|| "-".to_string());
+    let heading_area = Rect {
+        height: 1,
+        ..inner
+    };
+    screens::fill(frame, heading_area, theme::bar());
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(format!("{:<7}", "pid"), theme::bold_fg(theme::dim())),
+            Span::styled(format!("{:<26}", "command"), theme::bold_fg(theme::dim())),
+            Span::styled(format!("{:<14}", "state"), theme::bold_fg(theme::dim())),
+            Span::styled(format!("{:<8}", "age"), theme::bold_fg(theme::dim())),
+            Span::styled(format!("{:<10}", "owner"), theme::bold_fg(theme::dim())),
+            Span::styled("exit", theme::bold_fg(theme::dim())),
+        ])),
+        heading_area,
+    );
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for job in &app.jobs {
+        let color = match job.state {
+            kaval_protocol::JobState::Running => theme::accent(),
+            kaval_protocol::JobState::Completed { .. } => theme::success(),
+            kaval_protocol::JobState::Failed { .. } => theme::danger(),
+        };
+        let exit = job
+            .exit_code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "—".to_string());
         lines.push(Line::from(vec![
-            Span::styled(format!("{:<8}", j.display_id()), theme::fg(theme::accent())),
-            Span::raw(format!(" {:<22}", j.command)),
-            Span::raw(format!(" {:<12}", j.state_label())),
-            Span::raw(format!(" {:02}:{:02}   ", j.age_secs / 60, j.age_secs % 60)),
-            Span::raw(format!("{:<10}", j.owner)),
-            Span::styled(exit, theme::fg(theme::dim())),
+            Span::styled(format!("{:<7}", job.display_id()), theme::fg(color)),
+            Span::styled(
+                format!("{:<26}", wrap::truncate(&job.command, 25)),
+                theme::body(),
+            ),
+            Span::styled(
+                format!("{:<14}", wrap::truncate(&job.state_label(), 13)),
+                theme::fg(color),
+            ),
+            Span::styled(
+                format!(
+                    "{:<8}",
+                    format!("{:02}:{:02}", job.age_secs / 60, job.age_secs % 60)
+                ),
+                theme::muted(),
+            ),
+            Span::styled(format!("{:<10}", job.owner), theme::muted()),
+            Span::styled(exit, theme::muted()),
         ]));
     }
+    if lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "no background jobs",
+            theme::muted(),
+        )));
+    }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "k kill  l full log  w wake agent now  p pause polling",
-        theme::fg(theme::dim()),
-    )));
-    frame.render_widget(Paragraph::new(lines), inner);
+    lines.push(hint_bar(&[
+        ("k", "kill"),
+        ("l", "log"),
+        ("w", "wake agent"),
+        ("p", "pause polling"),
+        ("esc", "close"),
+    ]));
+
+    let body = Rect {
+        y: inner.y + 1,
+        height: inner.height.saturating_sub(1),
+        ..inner
+    };
+    frame.render_widget(Paragraph::new(lines), body);
 }

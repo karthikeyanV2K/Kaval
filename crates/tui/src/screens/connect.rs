@@ -37,7 +37,7 @@ pub fn catalogue() -> &'static [CatalogueEntry] {
 /// Renders the provider-connection overlay for the current stage.
 pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
     let popup = layout::centered(area, 60, 60);
-    let block = crate::screens::titled_block(" Connect ");
+    let block = crate::screens::panel(" Connect ", true);
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
 

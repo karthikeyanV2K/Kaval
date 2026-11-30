@@ -13,6 +13,9 @@ use crate::state::DockState;
 /// Number of rows reserved for the prompt + footer combined.
 pub const PROMPT_FOOTER_ROWS: u16 = 5;
 
+/// Rows the bordered input box takes when the terminal allows it.
+pub const PROMPT_ROWS: u16 = 3;
+
 /// Maximum dock height in rows.
 pub const DOCK_MAX_ROWS: u16 = 18;
 
@@ -46,7 +49,9 @@ pub fn main_bands_fit(area: Rect, dock: DockState, content_rows: u16) -> MainBan
     let h = area.height;
     let header_h = if h >= 1 { 1 } else { 0 };
     let pf_h = PROMPT_FOOTER_ROWS.min(h.saturating_sub(header_h));
-    let prompt_h = if pf_h >= 1 { 1 } else { 0 };
+    // The input is a bordered box when there is room; on very short terminals
+    // it collapses to a single line and the footer takes what is left.
+    let prompt_h = PROMPT_ROWS.min(pf_h);
     let footer_h = pf_h.saturating_sub(prompt_h);
 
     let body_and_dock = h.saturating_sub(header_h + pf_h);

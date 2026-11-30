@@ -280,7 +280,7 @@ async fn main() -> anyhow::Result<()> {
     if args.headless {
         run_headless(agent_loop, args.prompt, job_manager.clone(), job_rx).await?;
     } else {
-        run_tui(agent_loop, args.prompt, job_manager.clone(), job_rx).await?;
+        run_tui(agent_loop, provider, model.clone(), args.prompt, job_manager.clone(), job_rx).await?;
     }
 
     Ok(())
@@ -863,10 +863,33 @@ mod tests {
     }
 }
 
+/// Maps a discovered model to the protocol's picker row.
+fn model_summary(m: kaval_providers::ModelInfo) -> kaval_protocol::ModelSummary {
+    use kaval_providers::PriceTier;
+    kaval_protocol::ModelSummary {
+        id: m.id,
+        provider: m.provider,
+        context_window: m.context_window,
+        tools: m.capabilities.tools,
+        parallel: m.capabilities.parallel_tool_calls,
+        vision: m.capabilities.vision,
+        reasoning: m.capabilities.reasoning,
+        cost: match m.price_tier {
+            PriceTier::Free => "free",
+            PriceTier::Low => "$",
+            PriceTier::Medium => "$$",
+            PriceTier::High => "$$$",
+        }
+        .to_string(),
+    }
+}
+
 /// Run with TUI. The engine runs on its own task; the UI only exchanges
 /// `Op`/`Event` messages with it and never awaits a turn.
 async fn run_tui(
     agent_loop: AgentLoop,
+    provider: ProviderConfig,
+    model: String,
     initial_prompt: Option<String>,
     jobs: Arc<JobManager>,
     job_rx: tokio::sync::broadcast::Receiver<kaval_jobs::CompletionEvent>,
@@ -885,6 +908,35 @@ async fn run_tui(
         });
     }
 
+    // Fill the model picker without blocking startup: discovery runs on its
+    // own task and falls back to the bundled list (marked stale) on failure.
+    {
+        let tx = engine.events.clone();
+        let provider_name = provider.label().to_string();
+        tokio::spawn(async move {
+            let (infos, fresh) = match provider.model_kind() {
+                Some(kind) => kaval_providers::ModelLister::new().list(kind).await,
+                None => (Vec::new(), true),
+            };
+            let mut models: Vec<kaval_protocol::ModelSummary> =
+                infos.into_iter().map(model_summary).collect();
+            // Always offer the configured model, even if discovery missed it.
+            if !models.iter().any(|m| m.id == model) {
+                models.insert(0, kaval_protocol::ModelSummary {
+                    id: model,
+                    provider: provider_name,
+                    context_window: None,
+                    tools: true,
+                    parallel: true,
+                    vision: false,
+                    reasoning: false,
+                    cost: "?".to_string(),
+                });
+            }
+            let _ = tx.send(kaval_protocol::Event::Models { models, stale: !fresh });
+        });
+    }
+
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
@@ -892,6 +944,7 @@ async fn run_tui(
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new();
+    app.provider = provider.label().to_string();
     app.set_swarm_roster(&roster);
 
     if let Some(prompt) = initial_prompt {
@@ -915,8 +968,8 @@ async fn run_tui(
             if let CrosstermEvent::Mouse(m) = &ev {
                 use crossterm::event::MouseEventKind;
                 match m.kind {
-                    MouseEventKind::ScrollUp => app.scroll_back = app.scroll_back.saturating_add(3),
-                    MouseEventKind::ScrollDown => app.scroll_back = app.scroll_back.saturating_sub(3),
+                    MouseEventKind::ScrollUp => app.scroll = app.scroll.saturating_add(3),
+                    MouseEventKind::ScrollDown => app.scroll = app.scroll.saturating_sub(3),
                     _ => {}
                 }
             }

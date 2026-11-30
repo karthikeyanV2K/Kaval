@@ -249,6 +249,16 @@ impl Budget {
     }
 }
 
+/// Compact token count: exact below 1000, `1.2k` / `45k` / `1.3M` above.
+pub fn format_tokens(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=9_999 => format!("{:.1}k", n as f64 / 1000.0),
+        10_000..=999_999 => format!("{}k", n / 1000),
+        _ => format!("{:.1}M", n as f64 / 1_000_000.0),
+    }
+}
+
 /// Per-agent lifecycle state used for the header glyph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentState {

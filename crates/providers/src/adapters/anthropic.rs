@@ -123,13 +123,20 @@ fn build_body(req: &ChatRequest, max_tokens: u32, stream: bool) -> Value {
 }
 
 fn wire_message(message: &Message) -> Value {
+    // Anthropic carries tool results as `tool_result` blocks in a user turn;
+    // `tool_use_id` must match the originating `tool_use` block.
     if message.role == Role::Tool {
-        let block = json!({
-            "type": "tool_result",
-            "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
-            "content": message.content,
-        });
-        return json!({ "role": "user", "content": [block] });
+        if let Some(id) = &message.tool_call_id {
+            return json!({
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": id,
+                    "content": message.content,
+                }]
+            });
+        }
+        return json!({ "role": "user", "content": message.content });
     }
     let role = match message.role {
         Role::Assistant => "assistant",
@@ -278,7 +285,7 @@ mod tests {
 
     #[test]
     fn tool_message_serializes_tool_use_id() {
-        let message = Message::tool("result text", "toolu_42");
+        let message = Message::tool("toolu_42", "result text");
         let value = wire_message(&message);
         assert_eq!(value["role"], "user");
         assert_eq!(value["content"][0]["type"], "tool_result");

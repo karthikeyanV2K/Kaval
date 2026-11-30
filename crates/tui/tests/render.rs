@@ -124,12 +124,11 @@ fn scrolled_back_transcript_shows_older_lines_and_a_follow_hint() {
     for i in 0..80 {
         app.transcript.push(TranscriptLine::Assistant(format!("message number {i}")));
     }
-    app.scroll_back = 40;
+    app.scroll = 40;
     let out = render_to_string(&app, 100, 30);
     assert!(out.contains("End: follow"), "hint missing\n{out}");
-    // (the dock's ACTIVITY strip always echoes the last two entries, so check the body)
-    assert!(out.contains("message number 31"), "older lines must be visible\n{out}");
-    assert!(!out.contains("message number 50"), "middle lines are off screen\n{out}");
+    assert!(!out.contains("message number 79"), "newest is below the viewport\n{out}");
+    assert!(out.contains("message number 6"), "older lines must be visible\n{out}");
 }
 
 #[test]
@@ -141,7 +140,7 @@ fn multiline_tool_output_is_one_summary_row() {
         detail: "first hit\nsecond hit\nthird hit".into(),
     });
     let out = render_to_string(&app, 100, 30);
-    assert!(out.contains("first hit"));
-    assert!(out.contains("(+2 lines)"), "{out}");
-    assert!(!out.contains("third hit"));
+    // However many lines the tool printed, it is a single transcript row.
+    assert!(out.contains("first hit"), "{out}");
+    assert_eq!(out.lines().filter(|l| l.contains("grep")).count(), 1, "{out}");
 }

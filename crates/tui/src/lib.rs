@@ -13,6 +13,7 @@ pub mod render;
 pub mod screens;
 pub mod state;
 pub mod theme;
+pub mod wrap;
 
 pub use app::{App, Focus, Overlay};
 pub use render::render_to_string;

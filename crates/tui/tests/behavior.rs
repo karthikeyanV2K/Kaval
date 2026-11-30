@@ -92,6 +92,17 @@ fn submit_prompt_emits_send_user_message() {
 }
 
 #[test]
+fn submit_while_busy_keeps_the_draft() {
+    let mut app = App::new();
+    app.busy = true;
+    app.handle_action(keymap::Action::Char('h'));
+    app.handle_action(keymap::Action::Char('i'));
+    let outcome = app.handle_action(keymap::Action::Submit);
+    assert!(matches!(outcome, OpOutcome::None));
+    assert_eq!(app.prompt, "hi");
+}
+
+#[test]
 fn handle_op_send_user_message_records_transcript() {
     let mut app = App::new();
     let outcome = app.handle_op(Op::SendUserMessage { text: "hello".into() });
@@ -272,6 +283,39 @@ fn stats_event_updates_header_fields() {
     assert_eq!(app.ctx_pct, 37);
     assert!((app.budget.spent - 0.42).abs() < 1e-9);
     assert_eq!(app.budget.tokens, 14_000);
+}
+
+#[test]
+fn models_event_fills_the_picker_and_marks_stale() {
+    use kaval_protocol::ModelSummary;
+    let mut app = App::new();
+    assert!(app.models.is_empty());
+    app.handle_event(Event::Models {
+        models: vec![ModelSummary {
+            id: "gpt-4o".into(),
+            provider: "openai".into(),
+            context_window: Some(128_000),
+            tools: true,
+            parallel: true,
+            vision: true,
+            reasoning: false,
+            cost: "$$".into(),
+        }],
+        stale: true,
+    });
+    assert_eq!(app.models.len(), 1);
+    assert_eq!(app.models[0].context, "128k");
+    assert!(app.models_stale);
+}
+
+#[test]
+fn token_counts_are_exact_below_a_thousand() {
+    use kaval_tui::state::format_tokens;
+    assert_eq!(format_tokens(0), "0");
+    assert_eq!(format_tokens(999), "999");
+    assert_eq!(format_tokens(1_200), "1.2k");
+    assert_eq!(format_tokens(45_000), "45k");
+    assert_eq!(format_tokens(1_300_000), "1.3M");
 }
 
 #[test]
@@ -546,10 +590,10 @@ fn page_up_scrolls_and_end_follows() {
     use kaval_tui::keymap::Action;
     let mut app = kaval_tui::App::new();
     app.handle_action(Action::ScrollUp);
-    assert_eq!(app.scroll_back, 10);
+    assert_eq!(app.scroll, 5);
     app.handle_action(Action::ScrollDown);
-    assert_eq!(app.scroll_back, 0);
+    assert_eq!(app.scroll, 0);
     app.handle_action(Action::ScrollUp);
     app.handle_action(Action::ScrollEnd);
-    assert_eq!(app.scroll_back, 0);
+    assert_eq!(app.scroll, 0);
 }

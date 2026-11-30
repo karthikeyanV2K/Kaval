@@ -22,6 +22,33 @@ pub enum ProviderConfig {
 }
 
 impl ProviderConfig {
+    /// Short label used in the UI and in log lines.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::OpenAiChat => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::Groq => "groq",
+            Self::OpenAiCompatible => "openai-compatible",
+            Self::Mock => "mock",
+        }
+    }
+
+    /// The discovery family for listing this provider's models, if it has one.
+    ///
+    /// Providers without a public catalogue (Groq, generic compatible
+    /// endpoints, the mock) return `None`; the picker then shows just the
+    /// configured model.
+    pub fn model_kind(self) -> Option<kaval_providers::ProviderKind> {
+        use kaval_providers::ProviderKind as K;
+        match self {
+            Self::OpenAiChat => Some(K::OpenAi),
+            Self::Anthropic => Some(K::Anthropic),
+            Self::Gemini => Some(K::Gemini),
+            Self::Groq | Self::OpenAiCompatible | Self::Mock => None,
+        }
+    }
+
     /// Parse provider from string.
     pub fn from_str(s: &str) -> Result<Self> {
         match s.to_lowercase().as_str() {

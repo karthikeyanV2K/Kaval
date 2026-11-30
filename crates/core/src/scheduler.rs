@@ -69,6 +69,14 @@ impl CancellationToken {
         self.inner.cancelled.load(Ordering::SeqCst)
     }
 
+    /// Clear the cancelled flag so the token can guard the next turn.
+    ///
+    /// Callers that hold a clone (a UI cancel handle, a subagent guard) keep it
+    /// valid across turns instead of chasing a token the loop replaces.
+    pub fn reset(&self) {
+        self.inner.cancelled.store(false, Ordering::SeqCst);
+    }
+
     /// A child token that shares the parent's cancelled state (skeleton:
     /// cancelling either cancels both).
     pub fn child(&self) -> Self {

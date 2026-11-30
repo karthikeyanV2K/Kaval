@@ -90,13 +90,25 @@ fn build_body(req: &ChatRequest, stream: bool) -> Value {
     }
     for message in messages {
         if message.role == Role::Tool {
+            // The Responses API wants tool results as their own item type,
+            // correlated with the `function_call`'s `call_id`.
             input.push(json!({
                 "type": "function_call_output",
                 "call_id": message.tool_call_id.clone().unwrap_or_default(),
                 "output": message.content,
             }));
-        } else {
-            input.push(json!({ "role": role_str(message.role), "content": message.content }));
+            continue;
+        }
+        input.push(json!({ "role": role_str(message.role), "content": message.content }));
+        if let Some(calls) = &message.tool_calls {
+            for call in calls {
+                input.push(json!({
+                    "type": "function_call",
+                    "call_id": call.id,
+                    "name": call.name,
+                    "arguments": call.arguments,
+                }));
+            }
         }
     }
 
@@ -240,7 +252,7 @@ mod tests {
 
     #[test]
     fn tool_message_serializes_call_id() {
-        let message = Message::tool("result text", "call_42");
+        let message = Message::tool("call_42", "result text");
         let req = ChatRequest::new("gpt-4o").with_message(message);
         let body = build_body(&req, false);
         assert_eq!(body["input"][0]["type"], "function_call_output");

@@ -15,7 +15,7 @@ use crate::keymap::{self, Action};
 use crate::layout;
 use crate::screens;
 use crate::state::{
-    AgentState, ApprovalRequest, Budget, ConnectState, ContextItem, DockState, Job, Mode,
+    AgentState, ApprovalRequest, Budget, ConnectState, ContextItem, DockState, Job, LocalOp, Mode,
     ModelEntry, OpOutcome, Pane, RosterEntry, SessionNode, Todo, TodoState, TranscriptLine,
 };
 
@@ -140,6 +140,8 @@ pub struct App {
     hit: Cell<HitLayout>,
     /// Agent pane rectangles from the last render, paired with their pane index.
     pane_hits: RefCell<Vec<(usize, Rect)>>,
+    /// Transcript rows from the last render: screen row and the text on it.
+    transcript_rows: RefCell<Vec<(u16, String)>>,
     /// Horizontal prompt scroll in columns, recorded by the last render.
     prompt_scroll: Cell<u16>,
     /// Spinner tick counter (advanced by [`App::tick`]).
@@ -220,6 +222,7 @@ impl App {
             overlay_scroll: 0,
             hit: Cell::new(HitLayout::default()),
             pane_hits: RefCell::new(Vec::new()),
+            transcript_rows: RefCell::new(Vec::new()),
             prompt_scroll: Cell::new(0),
             tick: 0,
             diff_file: String::new(),
@@ -291,6 +294,25 @@ impl App {
     /// Rectangles of the visible agent panes from the last render.
     pub fn pane_hits(&self) -> Vec<(usize, Rect)> {
         self.pane_hits.borrow().clone()
+    }
+
+    /// Clears the transcript row cache at the start of a frame.
+    pub fn clear_transcript_rows(&self) {
+        self.transcript_rows.borrow_mut().clear();
+    }
+
+    /// Records the text shown on a transcript row (screen row).
+    pub fn push_transcript_row(&self, row: u16, text: &str) {
+        self.transcript_rows.borrow_mut().push((row, text.to_string()));
+    }
+
+    /// The text on the transcript row at `row`, if any.
+    pub fn transcript_row_at(&self, row: u16) -> Option<String> {
+        self.transcript_rows
+            .borrow()
+            .iter()
+            .find(|(r, _)| *r == row)
+            .map(|(_, text)| text.clone())
     }
 
     /// Records the horizontal prompt scroll used by the last render.
@@ -566,6 +588,13 @@ impl App {
             Event::SessionTree { branches } => {
                 self.apply_session_tree(&branches);
             }
+            Event::Notice { text } => {
+                self.transcript.push(TranscriptLine::Note(text));
+            }
+            Event::ProviderChanged { provider, model } => {
+                self.provider = provider;
+                self.model = model;
+            }
         }
     }
 
@@ -705,6 +734,15 @@ impl App {
             };
             return self.route_to_pane(&target, inner_event);
         }
+        // Notices and provider changes belong to the whole session, not to one
+        // pane, so they go through the global path.
+        if matches!(
+            event,
+            Event::Notice { .. } | Event::ProviderChanged { .. }
+        ) {
+            self.handle_event(event);
+            return true;
+        }
         let Some(idx) = self.panes.iter().position(|p| p.name == agent) else {
             return false;
         };
@@ -744,6 +782,8 @@ impl App {
             }
             // Global snapshots, not per-agent stream content.
             Event::Context { .. } | Event::SessionTree { .. } => {}
+            // Handled above, before the pane was picked.
+            Event::Notice { .. } | Event::ProviderChanged { .. } => {}
         }
         true
     }
@@ -992,6 +1032,15 @@ impl App {
                     None => OpOutcome::None,
                 }
             }
+            // Enter in the model picker applies the highlighted model.
+            Action::Submit if self.overlay == Overlay::ModelPicker => {
+                let model = self.selected_model();
+                self.close_overlay();
+                match model {
+                    Some(model) => OpOutcome::Send(Op::SetModel { model }),
+                    None => OpOutcome::None,
+                }
+            }
             // Enter in any other overlay dismisses it instead of sending the
             // hidden prompt to the engine.
             Action::Submit if self.overlay != Overlay::None => {
@@ -1055,6 +1104,19 @@ impl App {
                 }
                 OpOutcome::None
             }
+            Action::Paste => {
+                // The host reads the clipboard and calls `insert_text`.
+                OpOutcome::Local(LocalOp::Paste)
+            }
+            Action::CopyLastReply => match self.last_reply() {
+                Some(text) => OpOutcome::Local(LocalOp::Copy(text)),
+                None => {
+                    self.transcript.push(TranscriptLine::Note(
+                        "nothing to copy yet — no reply in the transcript".to_string(),
+                    ));
+                    OpOutcome::None
+                }
+            },
             Action::None => OpOutcome::None,
         }
     }
@@ -1078,6 +1140,16 @@ impl App {
 
     fn model_len(&self) -> usize {
         screens::model_picker::visible_indices(self).len()
+    }
+
+    /// The model under the highlight in the model picker.
+    fn selected_model(&self) -> Option<String> {
+        let visible = screens::model_picker::visible_indices(self);
+        let selected = self.model_cursor.min(visible.len().saturating_sub(1));
+        visible
+            .get(selected)
+            .and_then(|i| self.models.get(*i))
+            .map(|m| m.name.clone())
     }
 
     /// Moves the highlighted row of the active list, or the prompt history.
@@ -1170,6 +1242,49 @@ impl App {
         }
     }
 
+    /// Inserts text at the cursor (a paste).
+    ///
+    /// Newlines become spaces: the prompt is one line, and a pasted block
+    /// should not turn into a dozen separate messages.
+    pub fn insert_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match self.overlay {
+            Overlay::Palette => {
+                self.palette_query.push_str(&text.replace(['\r', '\n'], " "));
+                self.palette_cursor = 0;
+            }
+            Overlay::None => {
+                for c in text.replace(['\r', '\n'], " ").chars() {
+                    self.insert_char(c);
+                }
+            }
+            // The API-key field takes a paste as well: keys are long and are
+            // usually copied from somewhere else.
+            Overlay::Connect => {
+                if let ConnectState::EnterKey { key, .. } = &mut self.connect {
+                    key.push_str(text.trim_end_matches(['\r', '\n']));
+                }
+            }
+            // Read-only overlays have nowhere to put the text.
+            _ => {}
+        }
+    }
+
+    /// The last reply from the agent, for copying to the clipboard.
+    pub fn last_reply(&self) -> Option<String> {
+        self.transcript.iter().rev().find_map(|line| match line {
+            TranscriptLine::Assistant(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+            _ => None,
+        })
+    }
+
+    /// Adds a short note to the transcript (e.g. "copied 42 characters").
+    pub fn note(&mut self, text: String) {
+        self.transcript.push(TranscriptLine::Note(text));
+    }
+
     /// Handles a mouse event, returning any op to forward.
     ///
     /// Left-click focuses the region under the pointer (and places the prompt
@@ -1190,6 +1305,10 @@ impl App {
                     self.set_cursor_from_click(mouse.column);
                 } else if inside(hit.transcript, pos) || inside(hit.dock, pos) {
                     self.focus = Focus::Transcript;
+                    // Clicking a line copies it to the clipboard.
+                    if let Some(text) = self.transcript_row_at(mouse.row) {
+                        return OpOutcome::Local(LocalOp::Copy(text));
+                    }
                 } else if let Some(i) = self.pane_at(pos) {
                     self.focus = Focus::Pane(i);
                 }
@@ -1351,6 +1470,14 @@ impl App {
                 self.overlay = Overlay::None;
             }
             return OpOutcome::None;
+        }
+        // A key is long and usually copied from somewhere else, so pasting it
+        // has to work here too.
+        if in_key
+            && key.code == KeyCode::Char('v')
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            return OpOutcome::Local(LocalOp::Paste);
         }
         if !in_key {
             return match key.code {

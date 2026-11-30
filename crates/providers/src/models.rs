@@ -104,6 +104,8 @@ impl ModelInfo {
 pub enum ProviderKind {
     /// OpenAI-compatible `/v1/models`.
     OpenAi,
+    /// Groq's OpenAI-compatible `/openai/v1/models`.
+    Groq,
     /// Anthropic `/v1/models`.
     Anthropic,
     /// Google Gemini `models.list`.
@@ -119,6 +121,7 @@ impl ProviderKind {
     pub fn name(self) -> &'static str {
         match self {
             ProviderKind::OpenAi => "openai",
+            ProviderKind::Groq => "groq",
             ProviderKind::Anthropic => "anthropic",
             ProviderKind::Gemini => "gemini",
             ProviderKind::Ollama => "ollama",
@@ -129,6 +132,7 @@ impl ProviderKind {
     fn default_base(self) -> &'static str {
         match self {
             ProviderKind::OpenAi => "https://api.openai.com/v1",
+            ProviderKind::Groq => "https://api.groq.com/openai/v1",
             ProviderKind::Anthropic => "https://api.anthropic.com/v1",
             ProviderKind::Gemini => "https://generativelanguage.googleapis.com/v1beta",
             ProviderKind::Ollama => "http://localhost:11434",
@@ -170,10 +174,19 @@ impl ModelLister {
     /// Returns `(models, fresh)` where `fresh` is `false` when the data came
     /// from a stale cache or the bundled fallback registry.
     pub async fn list(&self, kind: ProviderKind) -> (Vec<ModelInfo>, bool) {
+        self.list_with_key(kind, "").await
+    }
+
+    /// List models for `kind`, authenticating with `api_key`.
+    ///
+    /// The model endpoints of the hosted providers need the account's key, so
+    /// without one the request is rejected and the bundled fallback list is
+    /// used instead.
+    pub async fn list_with_key(&self, kind: ProviderKind, api_key: &str) -> (Vec<ModelInfo>, bool) {
         if let Some(entry) = self.cached(kind) {
             return (entry.models, true);
         }
-        match self.fetch(kind).await {
+        match self.fetch(kind, api_key).await {
             Ok(models) => {
                 let models = if models.is_empty() {
                     fallback(kind)
@@ -214,12 +227,16 @@ impl ModelLister {
         }
     }
 
-    async fn fetch(&self, kind: ProviderKind) -> Result<Vec<ModelInfo>> {
+    async fn fetch(&self, kind: ProviderKind, api_key: &str) -> Result<Vec<ModelInfo>> {
         let base = kind.default_base();
         match kind {
-            ProviderKind::OpenAi | ProviderKind::OpenRouter => {
+            ProviderKind::OpenAi | ProviderKind::Groq | ProviderKind::OpenRouter => {
                 let url = format!("{base}/models");
-                let value: ListResponse = self.client.get(url).send().await?.json().await?;
+                let mut req = self.client.get(url);
+                if !api_key.is_empty() {
+                    req = req.bearer_auth(api_key);
+                }
+                let value: ListResponse = req.send().await?.json().await?;
                 Ok(value
                     .data
                     .into_iter()
@@ -228,7 +245,11 @@ impl ModelLister {
             }
             ProviderKind::Anthropic => {
                 let url = format!("{base}/models");
-                let value: ListResponse = self.client.get(url).send().await?.json().await?;
+                let mut req = self.client.get(url).header("anthropic-version", "2023-06-01");
+                if !api_key.is_empty() {
+                    req = req.header("x-api-key", api_key);
+                }
+                let value: ListResponse = req.send().await?.json().await?;
                 Ok(value
                     .data
                     .into_iter()
@@ -237,7 +258,11 @@ impl ModelLister {
             }
             ProviderKind::Gemini => {
                 let url = format!("{base}/models");
-                let value: GeminiList = self.client.get(url).send().await?.json().await?;
+                let mut req = self.client.get(url);
+                if !api_key.is_empty() {
+                    req = req.header("x-goog-api-key", api_key);
+                }
+                let value: GeminiList = req.send().await?.json().await?;
                 Ok(value
                     .models
                     .into_iter()
@@ -264,6 +289,7 @@ impl ModelLister {
 pub fn fallback(kind: ProviderKind) -> Vec<ModelInfo> {
     let ids: &[&str] = match kind {
         ProviderKind::OpenAi => &["gpt-4o", "gpt-4o-mini", "gpt-4-turbo"],
+        ProviderKind::Groq => &["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
         ProviderKind::Anthropic => &["claude-3-5-sonnet", "claude-3-opus", "claude-3-haiku"],
         ProviderKind::Gemini => &["gemini-1.5-pro", "gemini-1.5-flash"],
         ProviderKind::Ollama => &["llama3", "mistral", "qwen2.5"],

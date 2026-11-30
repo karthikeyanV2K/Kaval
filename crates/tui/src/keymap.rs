@@ -77,6 +77,10 @@ pub enum Action {
     ScrollTop,
     /// Return to following new output (Ctrl+End).
     ScrollEnd,
+    /// Put the system clipboard into the prompt (Ctrl+V).
+    Paste,
+    /// Copy the last reply to the system clipboard (Ctrl+Y).
+    CopyLastReply,
     /// No binding.
     None,
 }
@@ -107,6 +111,9 @@ pub fn map(key: KeyEvent, overlay_open: bool) -> Action {
     if ctrl {
         return match key.code {
             KeyCode::Char('m') => Action::OpenModelPicker,
+            // Clipboard: paste into the prompt, copy the last reply out.
+            KeyCode::Char('v') => Action::Paste,
+            KeyCode::Char('y') => Action::CopyLastReply,
             // Readline-style prompt editing.
             KeyCode::Char('a') => Action::Home,
             KeyCode::Char('e') => Action::End,

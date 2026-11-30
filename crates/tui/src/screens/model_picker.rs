@@ -63,7 +63,7 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
     lines.push(Line::from(""));
     lines.push(hint_bar(&[
         ("↑↓", "move"),
-        ("enter", "close"),
+        ("enter", "use"),
         ("r", "refresh"),
         ("esc", "close"),
     ]));

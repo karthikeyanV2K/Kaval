@@ -5,7 +5,7 @@ use kaval_tui::app::{Focus, Overlay};
 use kaval_tui::grid::{self, GridMode, GridPreset};
 use kaval_tui::keymap;
 use kaval_tui::layout;
-use kaval_tui::state::{DockState, OpOutcome, TodoState};
+use kaval_tui::state::{DockState, LocalOp, OpOutcome, TodoState};
 use kaval_tui::App;
 
 use crossterm::event::{
@@ -233,6 +233,98 @@ fn mouse_click_outside_an_overlay_closes_it() {
     let _ = kaval_tui::render_to_string(&app, 100, 40);
     app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0, 0));
     assert_eq!(app.overlay, Overlay::None);
+}
+
+#[test]
+fn ctrl_v_asks_the_host_to_paste() {
+    let mut app = App::new();
+    let outcome = app.handle_key(key(KeyCode::Char('v'), KeyModifiers::CONTROL));
+    assert_eq!(outcome, OpOutcome::Local(LocalOp::Paste));
+}
+
+#[test]
+fn copy_takes_the_last_reply() {
+    let mut app = App::new();
+    app.handle_event(Event::TextDelta { text: "the answer".into() });
+    let outcome = app.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert_eq!(
+        outcome,
+        OpOutcome::Local(LocalOp::Copy("the answer".to_string()))
+    );
+}
+
+#[test]
+fn copy_without_a_reply_says_so() {
+    let mut app = App::new();
+    let outcome = app.handle_key(key(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert!(matches!(outcome, OpOutcome::None));
+    assert!(matches!(
+        app.transcript.last(),
+        Some(kaval_tui::state::TranscriptLine::Note(_))
+    ));
+}
+
+#[test]
+fn pasted_text_lands_in_the_prompt_on_one_line() {
+    let mut app = App::new();
+    app.insert_text("first line\nsecond line");
+    assert_eq!(app.prompt, "first line second line");
+}
+
+#[test]
+fn clicking_a_transcript_line_copies_it() {
+    let mut app = kaval_tui::mock::main_app();
+    let _ = kaval_tui::render_to_string(&app, 100, 40);
+    let hit = app.hit_layout();
+    // The first body row of the transcript holds the user's message.
+    let outcome = app.handle_mouse(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        hit.transcript.x + 3,
+        hit.transcript.y + 1,
+    ));
+    match outcome {
+        OpOutcome::Local(LocalOp::Copy(text)) => {
+            assert!(!text.is_empty(), "the copied line must not be empty");
+        }
+        other => panic!("expected a copy, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_model_picker_sends_the_chosen_model() {
+    let mut app = kaval_tui::mock::model_picker_app();
+    app.overlay = Overlay::ModelPicker;
+    app.model_cursor = 1;
+    let outcome = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    let expected = app.models[1].name.clone();
+    match outcome {
+        OpOutcome::Send(Op::SetModel { model }) => assert_eq!(model, expected),
+        other => panic!("expected SetModel, got {other:?}"),
+    }
+    assert_eq!(app.overlay, Overlay::None);
+}
+
+#[test]
+fn a_notice_event_becomes_a_transcript_note() {
+    let mut app = App::new();
+    app.handle_event(Event::Notice {
+        text: "anthropic key saved".into(),
+    });
+    assert!(matches!(
+        app.transcript.last(),
+        Some(kaval_tui::state::TranscriptLine::Note(t)) if t == "anthropic key saved"
+    ));
+}
+
+#[test]
+fn a_provider_change_updates_the_header() {
+    let mut app = App::new();
+    app.handle_event(Event::ProviderChanged {
+        provider: "anthropic".into(),
+        model: "claude-3-5-sonnet".into(),
+    });
+    assert_eq!(app.provider, "anthropic");
+    assert_eq!(app.model, "claude-3-5-sonnet");
 }
 
 #[test]

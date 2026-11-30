@@ -6,13 +6,121 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kaval_jobs::{CompletionEvent, JobManager};
+use kaval_providers::provider::Provider;
 use kaval_vault::Vault;
 use kaval_protocol::{Event, JobState, Op, ProviderInfo, StopReason};
 use tokio::sync::{broadcast, mpsc};
 use tracing::info;
 
 use crate::agent_loop::AgentLoop;
+use crate::config::ProviderConfig;
 use crate::format_job_completion;
+
+/// Wraps a provider so it reports a distinct id.
+///
+/// The mock speaks the OpenAI protocol, so the adapter reports "openai"; the
+/// wrapper renames it to "mock" so the fallback notice in the UI is clear.
+struct LabelledProvider {
+    id: &'static str,
+    inner: Arc<dyn Provider>,
+}
+
+#[async_trait::async_trait]
+impl Provider for LabelledProvider {
+    fn id(&self) -> &str {
+        self.id
+    }
+
+    async fn complete(
+        &self,
+        req: &kaval_providers::types::ChatRequest,
+    ) -> kaval_providers::Result<kaval_providers::types::ChatResponse> {
+        self.inner.complete(req).await
+    }
+
+    async fn stream(
+        &self,
+        req: &kaval_providers::types::ChatRequest,
+    ) -> kaval_providers::Result<kaval_providers::provider::EventStream> {
+        self.inner.stream(req).await
+    }
+}
+
+/// Build the provider chain for `provider`.
+///
+/// `base_url`, when set, overrides the adapter's default endpoint. The mock is
+/// appended as a last-resort failover so a turn never hard-fails; the agent
+/// loop announces the fallback when it happens.
+pub(crate) fn provider_chain(
+    provider: &ProviderConfig,
+    api_key: &str,
+    base_url: Option<&str>,
+) -> anyhow::Result<Vec<Arc<dyn Provider>>> {
+    use kaval_providers::adapters::{Anthropic, Gemini, OpenAiChat};
+
+    let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
+
+    match provider {
+        ProviderConfig::OpenAiChat => {
+            let url = base_url
+                .map(str::to_string)
+                .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
+                .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+            providers.push(Arc::new(OpenAiChat::new(api_key).with_base_url(url)));
+        }
+        ProviderConfig::Anthropic => {
+            let url = base_url
+                .map(str::to_string)
+                .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok())
+                .unwrap_or_else(|| "https://api.anthropic.com/v1".to_string());
+            providers.push(Arc::new(
+                Anthropic::new(api_key).with_base_url(url).with_max_tokens(4096),
+            ));
+        }
+        ProviderConfig::Gemini => {
+            let url = base_url
+                .map(str::to_string)
+                .or_else(|| std::env::var("GEMINI_BASE_URL").ok())
+                .unwrap_or_else(|| {
+                    "https://generativelanguage.googleapis.com/v1beta".to_string()
+                });
+            providers.push(Arc::new(Gemini::new(api_key).with_base_url(url)));
+        }
+        ProviderConfig::Groq | ProviderConfig::OpenAiCompatible => {
+            let url = base_url
+                .map(str::to_string)
+                .unwrap_or_else(|| "https://api.groq.com/openai/v1".to_string());
+            providers.push(Arc::new(OpenAiChat::new(api_key).with_base_url(url)));
+        }
+        ProviderConfig::Mock => {
+            providers.push(Arc::new(LabelledProvider {
+                id: "mock",
+                inner: Arc::new(
+                    OpenAiChat::unauthenticated().with_base_url("http://127.0.0.1:8787/v1"),
+                ),
+            }));
+        }
+    }
+
+    // Add the mock as a last-resort failover (if it is not the provider).
+    if !matches!(provider, ProviderConfig::Mock) {
+        providers.push(Arc::new(LabelledProvider {
+            id: "mock",
+            inner: Arc::new(
+                OpenAiChat::unauthenticated().with_base_url("http://127.0.0.1:8787/v1"),
+            ),
+        }));
+    }
+
+    Ok(providers)
+}
+
+/// Everything the engine needs to rebuild a provider chain while running.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderContext {
+    /// Base URL override for the provider endpoint.
+    pub base_url: Option<String>,
+}
 
 /// Frontend-side handle to a running engine.
 pub struct Engine {
@@ -31,6 +139,7 @@ pub fn spawn(
     mut agent: AgentLoop,
     jobs: Arc<JobManager>,
     mut job_rx: broadcast::Receiver<CompletionEvent>,
+    ctx: ProviderContext,
 ) -> (Engine, tokio::task::JoinHandle<()>) {
     let (ops_tx, mut ops_rx) = mpsc::channel::<Op>(64);
     let (ev_tx, _) = broadcast::channel::<Event>(1024);
@@ -74,7 +183,12 @@ pub fn spawn(
                             None => break 'outer,
                             Some(Op::SendUserMessage { text }) => text,
                             Some(Op::SetApiKey { provider, api_key }) => {
-                                store_api_key(&ev_tx, &provider, &api_key);
+                                apply_api_key(&mut agent, &ev_tx, &provider, &api_key, &ctx);
+                                continue;
+                            }
+                            Some(Op::SetModel { model }) => {
+                                agent.set_model(model);
+                                agent.emit_stats();
                                 continue;
                             }
                             _ => continue,
@@ -94,7 +208,12 @@ pub fn spawn(
                             continue;
                         }
                         Some(Op::SetApiKey { provider, api_key }) => {
-                            store_api_key(&ev_tx, &provider, &api_key);
+                            apply_api_key(&mut agent, &ev_tx, &provider, &api_key, &ctx);
+                            continue;
+                        }
+                        Some(Op::SetModel { model }) => {
+                            agent.set_model(model);
+                            agent.emit_stats();
                             continue;
                         }
                     },
@@ -120,6 +239,11 @@ pub fn spawn(
             let swarm_handle = agent.spawn_swarm_tasks(swarm_tx.clone(), text.clone());
             let cancel = agent.begin_turn();
             let mut turn_error: Option<String> = None;
+            // A provider or model change is applied after the turn: the turn
+            // holds the agent loop mutably, and swapping the provider in the
+            // middle of a stream would break it.
+            let mut pending_key: Option<(String, String)> = None;
+            let mut pending_model: Option<String> = None;
             {
                 // The turn future holds `agent` mutably; the scope ends the
                 // borrow so the snapshots below can read the finished state.
@@ -143,7 +267,10 @@ pub fn spawn(
                                 let _ = approvals.resolve(&id, allow).await;
                             }
                             Some(Op::SetApiKey { provider, api_key }) => {
-                                store_api_key(&ev_tx, &provider, &api_key);
+                                pending_key = Some((provider, api_key));
+                            }
+                            Some(Op::SetModel { model }) => {
+                                pending_model = Some(model);
                             }
                         },
                         got = job_rx.recv() => { if let Ok(e) = got { announce_job(&ev_tx, &e); pending_jobs.push_back(e); } }
@@ -151,6 +278,13 @@ pub fn spawn(
                         _ = stats_tick.tick() => announce_new_jobs(&jobs, &mut announced, &ev_tx),
                     }
                 }
+            }
+            if let Some((provider, api_key)) = pending_key {
+                apply_api_key(&mut agent, &ev_tx, &provider, &api_key, &ctx);
+            }
+            if let Some(model) = pending_model {
+                agent.set_model(model);
+                agent.emit_stats();
             }
             if let Some(err) = turn_error {
                 let ev = Event::TurnComplete {
@@ -203,35 +337,118 @@ pub(crate) fn provider_catalogue(vault: &Vault) -> Vec<ProviderInfo> {
         .collect()
 }
 
+/// Write `api_key` for `provider` into the vault and return the refreshed
+/// provider catalogue. The key itself is never logged or echoed.
+fn save_key(provider: &str, api_key: &str) -> Result<Vec<ProviderInfo>, String> {
+    let vault = Vault::open().map_err(|e| format!("could not open the vault: {e}"))?;
+    vault
+        .set(provider, api_key)
+        .map_err(|e| format!("could not store the {provider} key: {e}"))?;
+    Ok(provider_catalogue(&vault))
+}
+
 /// Store `api_key` for `provider` in the vault, then refresh the provider list
 /// and post a transcript note. The key itself is never logged or echoed.
 ///
 /// On success a fresh [`Event::Providers`] snapshot and a
 /// [`Event::TextDelta`] confirmation are emitted; on failure an error note is
 /// emitted instead.
+#[cfg(test)]
 pub(crate) fn store_api_key(ev_tx: &broadcast::Sender<Event>, provider: &str, api_key: &str) {
-    match Vault::open() {
-        Ok(vault) => match vault.set(provider, api_key) {
-            Ok(()) => {
-                let _ = ev_tx.send(Event::Providers {
-                    providers: provider_catalogue(&vault),
-                });
-                let _ = ev_tx.send(Event::TextDelta {
-                    text: format!("\nstored key for {provider}\n"),
-                });
-            }
-            Err(e) => {
-                let _ = ev_tx.send(Event::TextDelta {
-                    text: format!("\nfailed to store key for {provider}: {e}\n"),
-                });
-            }
-        },
+    match save_key(provider, api_key) {
+        Ok(providers) => {
+            let _ = ev_tx.send(Event::Providers { providers });
+            let _ = ev_tx.send(Event::TextDelta {
+                text: format!("\nstored key for {provider}\n"),
+            });
+        }
         Err(e) => {
             let _ = ev_tx.send(Event::TextDelta {
-                text: format!("\nfailed to open vault: {e}\n"),
+                text: format!("\n{e}\n"),
             });
         }
     }
+}
+
+/// Store an API key for `provider` and make that provider the live one.
+///
+/// Storing the key alone is not enough: the running session keeps talking to
+/// the provider it started with. So the key is written to the vault, the
+/// provider chain is rebuilt around it, and the agent switches over straight
+/// away (with that provider's default model unless the user picked one).
+fn apply_api_key(
+    agent: &mut AgentLoop,
+    ev_tx: &broadcast::Sender<Event>,
+    provider: &str,
+    api_key: &str,
+    ctx: &ProviderContext,
+) {
+    let key = api_key.trim();
+    if key.is_empty() {
+        let _ = ev_tx.send(Event::Notice {
+            text: format!("no key entered for {provider}; nothing was stored"),
+        });
+        return;
+    }
+
+    // Persist first: the key must survive a restart.
+    match save_key(provider, key) {
+        Ok(providers) => {
+            let _ = ev_tx.send(Event::Providers { providers });
+        }
+        Err(e) => {
+            let _ = ev_tx.send(Event::Notice { text: e });
+            return;
+        }
+    }
+
+    // Then switch the live session over to it.
+    let (config, base_url) = match provider {
+        "ollama" => (
+            ProviderConfig::OpenAiCompatible,
+            Some("http://127.0.0.1:11434/v1".to_string()),
+        ),
+        "custom" => (
+            ProviderConfig::OpenAiCompatible,
+            ctx.base_url.clone().or_else(|| Some("http://127.0.0.1:8000/v1".to_string())),
+        ),
+        other => match ProviderConfig::from_str(other) {
+            Ok(cfg) => (cfg, ctx.base_url.clone()),
+            Err(_) => {
+                let _ = ev_tx.send(Event::Notice {
+                    text: format!("{other} is not a known provider; the key was stored but not used"),
+                });
+                return;
+            }
+        },
+    };
+
+    let chain = match provider_chain(&config, key, base_url.as_deref()) {
+        Ok(chain) => chain,
+        Err(e) => {
+            let _ = ev_tx.send(Event::Notice {
+                text: format!("could not build the {provider} client: {e}"),
+            });
+            return;
+        }
+    };
+    agent.set_providers(chain);
+
+    // Keep a model the user chose; otherwise take the provider's default.
+    let model = match agent.model() {
+        "" | "mock-model" => config.default_model().to_string(),
+        current => current.to_string(),
+    };
+    agent.set_model(model.clone());
+    agent.emit_stats();
+
+    let _ = ev_tx.send(Event::ProviderChanged {
+        provider: config.label().to_string(),
+        model: model.clone(),
+    });
+    let _ = ev_tx.send(Event::Notice {
+        text: format!("{provider} key saved — now using {}", model),
+    });
 }
 /// Announces jobs the frontend has not seen yet, with their command lines.
 fn announce_new_jobs(
@@ -258,4 +475,126 @@ fn announce_job(tx: &broadcast::Sender<Event>, ev: &CompletionEvent) {
         JobState::Running => JobState::Running,
     };
     let _ = tx.send(Event::JobUpdated { id: format!("job-{}", ev.job_id.0), state });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kaval_context::{Budget, Inspector};
+    use kaval_hooks::HookEngine;
+    use kaval_session::EventLog;
+    use kaval_subagents::{Limits, PlanGate, Swarm};
+    use kaval_tools::Registry as ToolsRegistry;
+
+    /// The crate-wide lock for tests that move environment variables.
+    use crate::ENV_LOCK;
+
+    /// Builds an agent loop that talks to the mock provider.
+    fn mock_agent(workspace: &std::path::Path) -> AgentLoop {
+        let jobs = Arc::new(JobManager::new(workspace.join("jobs")));
+        let log = EventLog::with_jsonl(workspace.join("session.jsonl")).expect("event log");
+        let sandbox = kaval_sandbox::create_with(
+            kaval_sandbox::SandboxMode::WorkspaceWrite,
+            workspace.to_path_buf(),
+            Vec::new(),
+        );
+        let providers = provider_chain(&ProviderConfig::Mock, "", None).expect("mock chain");
+        AgentLoop::new(
+            ToolsRegistry::with_job_manager(jobs.clone()),
+            providers,
+            log,
+            Inspector::new(),
+            Budget::new(10_000),
+            (*jobs).clone(),
+            sandbox,
+            Swarm::new(Limits::default()),
+            PlanGate::new(),
+            HookEngine::new(),
+            workspace.to_path_buf(),
+            "mock-model".to_string(),
+        )
+    }
+
+    #[test]
+    fn storing_a_key_switches_the_live_provider() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("kaval-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::env::set_var("KAVAL_VAULT_DIR", &dir);
+        std::env::set_var("KAVAL_VAULT_NO_KEYRING", "1");
+
+        let mut agent = mock_agent(&dir);
+        let (tx, mut rx) = broadcast::channel(16);
+        apply_api_key(
+            &mut agent,
+            &tx,
+            "anthropic",
+            "sk-test-key",
+            &ProviderContext { base_url: None },
+        );
+
+        // The key is stored, so it survives a restart.
+        let vault = Vault::open().expect("vault");
+        assert_eq!(
+            vault.get("anthropic").expect("get").as_deref(),
+            Some("sk-test-key")
+        );
+
+        // The live session now talks to the provider the key belongs to.
+        assert_eq!(agent.providers()[0].id(), "anthropic");
+        assert_eq!(agent.model(), "claude-3-5-sonnet");
+
+        // And the user is told about it.
+        let mut saw_change = false;
+        let mut saw_notice = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                Event::ProviderChanged { provider, .. } => {
+                    assert_eq!(provider, "anthropic");
+                    saw_change = true;
+                }
+                Event::Notice { text } => {
+                    assert!(text.contains("anthropic"), "unexpected notice: {text}");
+                    saw_notice = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_change, "the UI must learn about the new provider");
+        assert!(saw_notice, "the UI must show a confirmation");
+
+        std::env::remove_var("KAVAL_VAULT_DIR");
+        std::env::remove_var("KAVAL_VAULT_NO_KEYRING");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_key_is_refused() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("kaval-empty-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::env::set_var("KAVAL_VAULT_DIR", &dir);
+        std::env::set_var("KAVAL_VAULT_NO_KEYRING", "1");
+
+        let mut agent = mock_agent(&dir);
+        let (tx, mut rx) = broadcast::channel(16);
+        apply_api_key(
+            &mut agent,
+            &tx,
+            "anthropic",
+            "   ",
+            &ProviderContext { base_url: None },
+        );
+
+        // The provider is untouched: no key, no switch.
+        assert_eq!(agent.providers()[0].id(), "mock");
+        assert_eq!(agent.model(), "mock-model");
+        assert!(matches!(rx.try_recv(), Ok(Event::Notice { .. })));
+
+        std::env::remove_var("KAVAL_VAULT_DIR");
+        std::env::remove_var("KAVAL_VAULT_NO_KEYRING");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -396,7 +396,7 @@ pub enum TranscriptLine {
 ///
 /// The TUI never talks to the engine directly; it records intent here and the
 /// host wires this back to the engine.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpOutcome {
     /// No outbound op.
     None,
@@ -405,6 +405,20 @@ pub enum OpOutcome {
     /// Forward several ops to the engine (e.g. one `Approve` per pending
     /// approval when the user resolves the whole modal at once).
     SendMany(Vec<kaval_protocol::Op>),
+    /// A host-local action (the clipboard), which the host performs itself.
+    Local(LocalOp),
+}
+
+/// An action the host performs locally, without involving the engine.
+///
+/// The TUI is a pure state machine, so it cannot touch the system clipboard
+/// itself: it asks the host to do it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalOp {
+    /// Copy this text to the system clipboard.
+    Copy(String),
+    /// Read the system clipboard and insert it where the cursor is.
+    Paste,
 }
 
 /// Static tool catalogue entry (for palette / spec display).

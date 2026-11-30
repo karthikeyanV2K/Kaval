@@ -35,16 +35,16 @@ impl ProviderConfig {
 
     /// The discovery family for listing this provider's models, if it has one.
     ///
-    /// Providers without a public catalogue (Groq, generic compatible
-    /// endpoints, the mock) return `None`; the picker then shows just the
-    /// configured model.
+    /// Providers without a public catalogue (generic compatible endpoints, the
+    /// mock) return `None`; the picker then shows just the configured model.
     pub fn model_kind(self) -> Option<kaval_providers::ProviderKind> {
         use kaval_providers::ProviderKind as K;
         match self {
             Self::OpenAiChat => Some(K::OpenAi),
             Self::Anthropic => Some(K::Anthropic),
             Self::Gemini => Some(K::Gemini),
-            Self::Groq | Self::OpenAiCompatible | Self::Mock => None,
+            Self::Groq => Some(K::Groq),
+            Self::OpenAiCompatible | Self::Mock => None,
         }
     }
 
@@ -84,6 +84,108 @@ impl ProviderConfig {
             ProviderConfig::Mock => None,
         }
     }
+
+    /// The model used when the provider is chosen but no model is configured.
+    ///
+    /// The names match the bundled fallback catalogue in `kaval-providers`, so
+    /// a freshly connected provider has a model that is known to exist.
+    pub fn default_model(self) -> &'static str {
+        match self {
+            ProviderConfig::OpenAiChat | ProviderConfig::OpenAiCompatible => "gpt-4o-mini",
+            ProviderConfig::Anthropic => "claude-3-5-sonnet",
+            ProviderConfig::Gemini => "gemini-1.5-flash",
+            ProviderConfig::Groq => "llama-3.3-70b-versatile",
+            ProviderConfig::Mock => "mock-model",
+        }
+    }
+}
+
+/// Picks the model the agent should use when the user did not name one.
+///
+/// A bundled default can be unusable: a model may have been retired, or the
+/// account may not have access to it. So the provider's own model list is the
+/// better source, and the best chat model in it wins. Discovery is best
+/// effort: when it fails, the bundled default is kept.
+pub async fn pick_model(
+    provider: ProviderConfig,
+    api_key: &str,
+    fallback_model: String,
+) -> String {
+    let Some(kind) = provider.model_kind() else {
+        return fallback_model;
+    };
+    let lister = kaval_providers::ModelLister::new();
+    let (models, fresh) = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        lister.list_with_key(kind, api_key),
+    )
+    .await
+    .unwrap_or((Vec::new(), false));
+    if !fresh {
+        return fallback_model;
+    }
+    models
+        .iter()
+        .filter(|m| is_chat_model(&m.id))
+        .max_by_key(|m| model_score(&m.id))
+        .map(|m| m.id.clone())
+        .unwrap_or(fallback_model)
+}
+
+/// `true` when the model is a chat model (not an embedder, guard or audio
+/// model).
+fn is_chat_model(id: &str) -> bool {
+    let lower = id.to_lowercase();
+    ![
+        "guard", "whisper", "embed", "moderation", "tts", "rerank", "bge-", "all-minilm",
+    ]
+    .iter()
+    .any(|bad| lower.contains(bad))
+}
+
+/// Scores a model id so the best chat model can be picked automatically.
+///
+/// Bigger models win, then known families, then a mild preference for the
+/// mid tier (sonnet, flash) over the top tier (opus).
+fn model_score(id: &str) -> i32 {
+    let lower = id.to_lowercase();
+    let mut score = 0i32;
+
+    // The size in the name, e.g. "gpt-oss-120b" -> 120.
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'b' {
+                if let Ok(size) = lower[start..i].parse::<i32>() {
+                    score += size.min(1000);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    if ["gpt", "claude", "llama", "qwen", "gemma", "mistral"]
+        .iter()
+        .any(|family| lower.contains(family))
+    {
+        score += 20;
+    }
+    if lower.contains("sonnet") || lower.contains("flash") {
+        score += 5;
+    }
+    if lower.contains("opus") {
+        score -= 2;
+    }
+    if lower.contains("preview") || lower.contains("experimental") {
+        score -= 10;
+    }
+    score
 }
 
 /// Sandbox mode configuration.
@@ -221,5 +323,20 @@ mod tests {
             ProviderConfig::from_str("openai_compatible").unwrap(),
             ProviderConfig::OpenAiCompatible
         );
+    }
+
+    #[test]
+    fn model_picking_prefers_the_biggest_chat_model() {
+        // Bigger models win.
+        assert!(
+            model_score("openai/gpt-oss-120b") > model_score("qwen/qwen3.8-27b"),
+            "the 120b model must win"
+        );
+        // Guard and audio models are not chat models.
+        assert!(!is_chat_model("meta-llama/llama-prompt-guard-2-22m"));
+        assert!(!is_chat_model("whisper-large-v3"));
+        assert!(is_chat_model("openai/gpt-oss-120b"));
+        // A mid-tier family beats the top tier.
+        assert!(model_score("claude-3-5-sonnet") > model_score("claude-3-opus"));
     }
 }

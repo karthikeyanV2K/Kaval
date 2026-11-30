@@ -76,7 +76,15 @@ fn render_transcript(app: &App, frame: &mut Frame, area: Rect) {
     let max_start = total.saturating_sub(height);
     let start = max_start.saturating_sub(app.scroll as usize);
 
-    let visible: Vec<Line<'static>> = lines.into_iter().skip(start).take(height).collect();
+    // Remember what each visible row holds, so a click can copy it.
+    app.clear_transcript_rows();
+    let mut visible: Vec<Line<'static>> = Vec::new();
+    for (i, (line, copy)) in lines.iter().skip(start).take(height).enumerate() {
+        if let Some(text) = copy {
+            app.push_transcript_row(area.y + i as u16, text);
+        }
+        visible.push(line.clone());
+    }
     frame.render_widget(Paragraph::new(visible), area);
 
     // Scrolled back: say how to get back to the live tail.
@@ -130,46 +138,61 @@ fn render_welcome(frame: &mut Frame, area: Rect) {
 }
 
 /// Flattens the transcript into wrapped, styled visual lines.
-fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line<'static>> = Vec::new();
+///
+/// Each line carries the text a click should copy (`None` for headings and
+/// blank rows, which have nothing worth copying).
+fn transcript_lines(app: &App, width: usize) -> Vec<(Line<'static>, Option<String>)> {
+    let mut lines: Vec<(Line<'static>, Option<String>)> = Vec::new();
     for entry in &app.transcript {
         match entry {
             TranscriptLine::User(text) => {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!(" {} you ", glyph::YOU),
-                        theme::soft_chip(theme::accent()),
-                    ),
-                ]));
+                lines.push((
+                    Line::from(vec![
+                        Span::styled(
+                            format!(" {} you ", glyph::YOU),
+                            theme::soft_chip(theme::accent()),
+                        ),
+                    ]),
+                    None,
+                ));
                 push_body(&mut lines, text, width, theme::body());
-                lines.push(Line::from(""));
+                lines.push((Line::from(""), None));
             }
             TranscriptLine::Assistant(text) => {
-                lines.push(Line::from(Span::styled(
-                    format!("{} kaval", glyph::AGENT),
-                    theme::bold_fg(theme::accent()),
-                )));
+                lines.push((
+                    Line::from(Span::styled(
+                        format!("{} kaval", glyph::AGENT),
+                        theme::bold_fg(theme::accent()),
+                    )),
+                    None,
+                ));
                 push_body(&mut lines, text, width, theme::body());
-                lines.push(Line::from(""));
+                lines.push((Line::from(""), None));
             }
             TranscriptLine::Plan(text) => {
-                lines.push(Line::from(Span::styled(
-                    format!("{} plan", glyph::PLAN),
-                    theme::bold_fg(theme::warning()),
-                )));
+                lines.push((
+                    Line::from(Span::styled(
+                        format!("{} plan", glyph::PLAN),
+                        theme::bold_fg(theme::warning()),
+                    )),
+                    None,
+                ));
                 push_body(&mut lines, text, width, theme::fg(theme::text()));
-                lines.push(Line::from(""));
+                lines.push((Line::from(""), None));
             }
             TranscriptLine::ToolRunning { name, detail, .. } => {
                 let head = format!("  {} {name}", theme::spinner(app.tick));
                 let used = head.chars().count() + 2;
-                lines.push(Line::from(vec![
-                    Span::styled(head, theme::fg(theme::accent())),
-                    Span::styled(
-                        format!("  {}", wrap::one_line(detail, width.saturating_sub(used))),
-                        theme::muted(),
-                    ),
-                ]));
+                lines.push((
+                    Line::from(vec![
+                        Span::styled(head, theme::fg(theme::accent())),
+                        Span::styled(
+                            format!("  {}", wrap::one_line(detail, width.saturating_sub(used))),
+                            theme::muted(),
+                        ),
+                    ]),
+                    Some(detail.clone()),
+                ));
             }
             TranscriptLine::ToolDone { name, detail } => {
                 let failed = detail.starts_with("Error:") || detail.contains("\n\nError:");
@@ -180,19 +203,25 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                 };
                 let head = format!("  {mark} {name}");
                 let used = head.chars().count() + 2;
-                lines.push(Line::from(vec![
-                    Span::styled(head, theme::fg(color)),
-                    Span::styled(
-                        format!("  {}", wrap::one_line(detail, width.saturating_sub(used))),
-                        theme::muted(),
-                    ),
-                ]));
+                lines.push((
+                    Line::from(vec![
+                        Span::styled(head, theme::fg(color)),
+                        Span::styled(
+                            format!("  {}", wrap::one_line(detail, width.saturating_sub(used))),
+                            theme::muted(),
+                        ),
+                    ]),
+                    Some(detail.clone()),
+                ));
             }
             TranscriptLine::Note(text) => {
-                lines.push(Line::from(Span::styled(
-                    format!("  {} {text}", glyph::BULLET),
-                    theme::muted(),
-                )));
+                lines.push((
+                    Line::from(Span::styled(
+                        format!("  {} {text}", glyph::BULLET),
+                        theme::muted(),
+                    )),
+                    Some(text.clone()),
+                ));
             }
         }
     }
@@ -200,14 +229,22 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
 }
 
 /// Pushes a message body, wrapped and indented under its heading.
-fn push_body(lines: &mut Vec<Line<'static>>, text: &str, width: usize, style: Style) {
+fn push_body(
+    lines: &mut Vec<(Line<'static>, Option<String>)>,
+    text: &str,
+    width: usize,
+    style: Style,
+) {
     let indent = 2usize;
     let body_width = width.saturating_sub(indent).max(4);
     for chunk in wrap::wrap(text, body_width) {
-        lines.push(Line::from(vec![
-            Span::raw(" ".repeat(indent)),
-            Span::styled(chunk, style),
-        ]));
+        lines.push((
+            Line::from(vec![
+                Span::raw(" ".repeat(indent)),
+                Span::styled(chunk.clone(), style),
+            ]),
+            Some(chunk),
+        ));
     }
 }
 

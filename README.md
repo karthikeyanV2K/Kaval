@@ -29,6 +29,11 @@ cargo run -p kaval-cli -- auth set anthropic sk-ant-...
 cargo run -p kaval-cli -- --provider anthropic --model claude-sonnet-4-5
 ```
 
+A key that is already in the vault is enough on its own: the next `kaval` picks
+that provider up by itself. You can also add a key from inside the TUI with
+**/connect** — the key is saved to the vault *and* the running session switches
+to that provider right away (the header shows the new provider and model).
+
 Useful flags: `--headless --prompt "..."` for a one-shot run, `--config <path>`,
 `--api-key`, `--base-url`, `--sandbox-mode`, `--max-agents`, `--token-budget`.
 The config file lives at `%APPDATA%\kaval\config.toml` on Windows and
@@ -45,8 +50,19 @@ back when you reach the bottom). **Enter** sends, **Esc** cancels the turn.
 the pane focus in the swarm view. **/** on an empty prompt opens the command
 palette, the way opencode does: type the command name to filter, **↑/↓** move
 the highlight, **Enter** runs it. A command typed straight into the prompt
-(`/jobs`) runs the same way. **Ctrl+M** opens the model picker. In any list,
-**Esc** closes. Enter never sends a hidden prompt while a dialog is open.
+(`/jobs`) runs the same way. **Ctrl+M** opens the model picker; **Enter** on a
+model uses it from then on. In any list, **Esc** closes. Enter never sends a
+hidden prompt while a dialog is open.
+
+### Copy and paste
+
+- **Ctrl+V** pastes the clipboard into the prompt, at the cursor. A paste that
+  contains newlines becomes one line, so a pasted block is not sent as many
+  separate messages.
+- **Ctrl+Y** (or **/copy**) copies the agent's last reply to the clipboard.
+- **Clicking a line in the transcript** copies that line.
+- **/paste** pastes from the command palette, and the API-key field in
+  **/connect** accepts a pasted key too.
 
 Mouse input works too: click the input line to focus it (the cursor lands at the
 clicked column), click the transcript or dock to focus them, click an agent pane
@@ -514,7 +530,12 @@ Columns come from the provider's model list plus a cached capability probe. A fa
 | Alt+C | Context inspector |
 | Alt+B | Session tree |
 | / | Command palette (on an empty prompt) |
+| /connect | Add an API key (switches the live provider) |
+| /copy | Copy the last reply to the clipboard |
+| /paste | Paste the clipboard into the prompt |
 | Ctrl+M | Model picker |
+| Ctrl+V | Paste the clipboard into the prompt |
+| Ctrl+Y | Copy the last reply to the clipboard |
 | Tab | Mode: plan, edit, auto (main view) / focus next pane (swarm view) |
 | Esc | Cancel the turn (cancels the whole tool tree) |
 | Shift+Tab | Focus previous pane (swarm view) |

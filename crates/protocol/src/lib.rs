@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub const PROTOCOL_VERSION: u16 = 1;
 
 /// Operations a frontend may send to the engine.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
     /// Submit a user message; starts or continues a turn.
@@ -18,6 +18,8 @@ pub enum Op {
     Approve { id: String, allow: bool },
     /// Set an API key for a provider.
     SetApiKey { provider: String, api_key: String },
+    /// Switch the model the agent talks to.
+    SetModel { model: String },
 }
 
 /// Events the engine streams back to frontends.
@@ -96,6 +98,12 @@ pub enum Event {
     /// Models offered by the active provider. `stale` is true when the list
     /// is the bundled fallback or a stale cache rather than a live fetch.
     Models { models: Vec<ModelSummary>, stale: bool },
+    /// A short message for the user that is not part of the assistant stream
+    /// (e.g. "stored the anthropic key", "fell back to the mock provider").
+    Notice { text: String },
+    /// The active provider and model changed (a key was stored, or a model
+    /// was picked from the model list).
+    ProviderChanged { provider: String, model: String },
 }
 
 /// A model as shown in the picker.

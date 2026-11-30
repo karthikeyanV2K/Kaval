@@ -195,6 +195,27 @@ impl AgentLoop {
         }
     }
 
+    /// Replace the provider chain (used when the user stores a new API key).
+    pub fn set_providers(&mut self, providers: Vec<Arc<dyn Provider>>) {
+        self.providers = providers;
+    }
+
+    /// Switch the model the agent talks to.
+    pub fn set_model(&mut self, model: String) {
+        self.model = model;
+    }
+
+    /// The model the agent currently talks to.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// The provider chain the agent talks to.
+    #[cfg(test)]
+    pub fn providers(&self) -> &[Arc<dyn Provider>] {
+        &self.providers
+    }
+
     /// Builds an [`Event::Stats`] snapshot from the live engine state.
     ///
     /// The model name comes from the active target model, the context
@@ -554,10 +575,27 @@ impl AgentLoop {
         tx: &mpsc::Sender<Event>,
     ) -> Result<ChatResponse> {
         let mut last_err = None;
-        for provider in &self.providers {
+        for (i, provider) in self.providers.iter().enumerate() {
             match provider.stream(request).await {
                 Ok(stream) => return self.consume_stream(stream, tx).await,
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    // Say it out loud when the chain falls through to another
+                    // provider, so a mock answer is never mistaken for the
+                    // real one.
+                    if let Some(next) = self.providers.get(i + 1) {
+                        let _ = tx
+                            .send(Event::Notice {
+                                text: format!(
+                                    "{} failed ({}); trying {}",
+                                    provider.id(),
+                                    e,
+                                    next.id()
+                                ),
+                            })
+                            .await;
+                    }
+                    last_err = Some(e);
+                }
             }
         }
         Err(last_err

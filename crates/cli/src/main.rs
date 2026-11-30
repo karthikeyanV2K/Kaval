@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use clap::Parser;
 use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event as CrosstermEvent},
+    event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event as CrosstermEvent},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -14,23 +14,25 @@ use kaval_context::{Budget, ContextKind, Inspector};
 use kaval_hooks::HookEngine;
 use kaval_jobs::JobManager;
 use kaval_protocol::Op;
-use kaval_providers::{
-    adapters::{Anthropic, Gemini, OpenAiChat},
-    provider::Provider,
-};
 use kaval_sandbox::create_with as create_sandbox;
 use kaval_session::EventLog;
 use kaval_subagents::{AgentSpec, Limits, PlanGate, Role, Swarm};
 use kaval_tools::Registry as ToolsRegistry;
 use kaval_worktrees::WorktreeManager;
-use kaval_tui::{App, state::OpOutcome};
+use kaval_tui::{App, state::{LocalOp, OpOutcome}};
 use ratatui::{Terminal, backend::CrosstermBackend};
 use tracing::info;
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
 mod agent_loop;
+mod clipboard;
 mod engine;
 mod config;
+
+/// Serializes the tests that mutate process-wide environment variables
+/// (the vault directory, provider keys).
+#[cfg(test)]
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use agent_loop::AgentLoop;
 use config::{Config, ProviderConfig};
@@ -210,6 +212,14 @@ async fn main() -> anyhow::Result<()> {
     } else {
         resolve_api_key(config.api_key.as_deref(), &provider, config.api_key_env.as_deref())?
     };
+    // Without an explicit model, ask the provider which models this account
+    // can use: the bundled default may have been retired or may be out of
+    // reach for this key.
+    let model = if config.model.is_none() && provider != ProviderConfig::Mock {
+        config::pick_model(provider, &api_key, model).await
+    } else {
+        model
+    };
     let sandbox_mode = config.sandbox_mode.unwrap_or(config::SandboxModeConfig::WorkspaceWrite);
     // Sub-agents are opt-in (each one is a full provider call stream plus a git
     // worktree): default is the lead only. Use --max-agents N (N>1) to fan out.
@@ -220,9 +230,7 @@ async fn main() -> anyhow::Result<()> {
     info!("Starting kaval with provider={:?}, model={}, sandbox={:?}", provider, model, sandbox_mode);
 
     // Create provider chain with failover
-    let provider_chain =
-        create_provider_chain(&provider, &model, &api_key, token_budget, config.base_url.as_deref())
-            .await?;
+    let provider_chain = engine::provider_chain(&provider, &api_key, config.base_url.as_deref())?;
 
     // Create sandbox
     let workspace = std::env::current_dir()?;
@@ -296,7 +304,19 @@ async fn main() -> anyhow::Result<()> {
     if args.headless {
         run_headless(agent_loop, args.prompt, job_manager.clone(), job_rx).await?;
     } else {
-        run_tui(agent_loop, provider, model.clone(), args.prompt, job_manager.clone(), job_rx).await?;
+        run_tui(
+            agent_loop,
+            job_manager.clone(),
+            job_rx,
+            TuiOptions {
+                provider,
+                model: model.clone(),
+                initial_prompt: args.prompt,
+                base_url: config.base_url.clone(),
+                api_key: api_key.clone(),
+            },
+        )
+        .await?;
     }
 
     Ok(())
@@ -364,19 +384,41 @@ fn resolve_auth_secret(arg: Option<&str>) -> anyhow::Result<String> {
 /// nothing is configured.
 /// Pick the provider and model to run with.
 ///
-/// Explicit configuration always wins. When nothing is configured the CLI runs
-/// the bundled mock, which needs no API key, so the TUI is always reachable.
+/// Explicit configuration always wins. When no provider is configured the CLI
+/// looks in the vault: a provider that already has a key is used, so a key
+/// saved earlier (in the TUI or with `kaval auth set`) works on the next
+/// start. With nothing configured at all the CLI runs the bundled mock, which
+/// needs no API key, so the TUI is always reachable.
 fn resolve_provider_and_model(
     provider: Option<ProviderConfig>,
     model: Option<String>,
 ) -> anyhow::Result<(ProviderConfig, String)> {
-    let provider = provider.unwrap_or(ProviderConfig::Mock);
+    let provider = match provider {
+        Some(p) => p,
+        None => vault_provider().unwrap_or(ProviderConfig::Mock),
+    };
     let model = match model {
         Some(m) => m,
-        None if provider == ProviderConfig::Mock => "mock-model".to_string(),
-        None => anyhow::bail!("model not configured: pass --model or set model in config.toml"),
+        None => provider.default_model().to_string(),
     };
     Ok((provider, model))
+}
+
+/// The first provider in the vault that has a key stored.
+///
+/// The order is fixed so the same provider is picked on every start.
+fn vault_provider() -> Option<ProviderConfig> {
+    let vault = kaval_vault::Vault::open().ok()?;
+    for id in ["anthropic", "openai", "gemini", "groq", "openai_compatible"] {
+        if let Ok(Some(secret)) = vault.get(id) {
+            if !secret.trim().is_empty() {
+                if let Ok(cfg) = ProviderConfig::from_str(id) {
+                    return Some(cfg);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn resolve_api_key(
@@ -468,68 +510,6 @@ async fn spawn_default_roster(
         }
     }
     Ok(())
-}
-
-/// Create the provider chain with retry policy and failover to mock.
-///
-/// `base_url`, when set (CLI `--base-url` or config `base_url`), overrides the
-/// adapter's default endpoint. The `groq` and `openai_compatible` providers are
-/// served by the OpenAI Chat adapter pointed at Groq's endpoint.
-async fn create_provider_chain(
-    provider: &ProviderConfig,
-    _model: &str,
-    api_key: &str,
-    _token_budget: u64,
-    base_url: Option<&str>,
-) -> anyhow::Result<Vec<Arc<dyn Provider>>> {
-    let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
-
-    // Primary provider
-    match provider {
-        ProviderConfig::OpenAiChat => {
-            let url = base_url
-                .map(str::to_string)
-                .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
-                .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-            let p = OpenAiChat::new(api_key).with_base_url(url);
-            providers.push(Arc::new(p));
-        }
-        ProviderConfig::Anthropic => {
-            let url = base_url
-                .map(str::to_string)
-                .or_else(|| std::env::var("ANTHROPIC_BASE_URL").ok())
-                .unwrap_or_else(|| "https://api.anthropic.com/v1".to_string());
-            let p = Anthropic::new(api_key).with_base_url(url).with_max_tokens(4096);
-            providers.push(Arc::new(p));
-        }
-        ProviderConfig::Gemini => {
-            let url = base_url
-                .map(str::to_string)
-                .or_else(|| std::env::var("GEMINI_BASE_URL").ok())
-                .unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta".to_string());
-            let p = Gemini::new(api_key).with_base_url(url);
-            providers.push(Arc::new(p));
-        }
-        ProviderConfig::Groq | ProviderConfig::OpenAiCompatible => {
-            let url = base_url
-                .map(str::to_string)
-                .unwrap_or_else(|| "https://api.groq.com/openai/v1".to_string());
-            let p = OpenAiChat::new(api_key).with_base_url(url);
-            providers.push(Arc::new(p));
-        }
-        ProviderConfig::Mock => {
-            let p = OpenAiChat::unauthenticated().with_base_url("http://127.0.0.1:8787/v1");
-            providers.push(Arc::new(p));
-        }
-    }
-
-    // Add mock as last resort failover (if not already mock)
-    if !matches!(provider, ProviderConfig::Mock) {
-        let mock = OpenAiChat::unauthenticated().with_base_url("http://127.0.0.1:8787/v1");
-        providers.push(Arc::new(mock));
-    }
-
-    Ok(providers)
 }
 
 /// Build the system prompt for the agent.
@@ -711,8 +691,50 @@ fn model_summary(m: kaval_providers::ModelInfo) -> kaval_protocol::ModelSummary 
     }
 }
 
+/// Fetch the model list for `provider` in the background and publish it.
+///
+/// Discovery can be slow (or fail without a key), so it never blocks the
+/// event loop: the picker gets the bundled fallback list, marked stale.
+fn refresh_models(
+    tx: tokio::sync::broadcast::Sender<kaval_protocol::Event>,
+    provider: ProviderConfig,
+    model: String,
+    api_key: String,
+) {
+    tokio::spawn(async move {
+        let provider_name = provider.label().to_string();
+        let (infos, fresh) = match provider.model_kind() {
+            Some(kind) => {
+                kaval_providers::ModelLister::new()
+                    .list_with_key(kind, &api_key)
+                    .await
+            }
+            None => (Vec::new(), true),
+        };
+        let mut models: Vec<kaval_protocol::ModelSummary> =
+            infos.into_iter().map(model_summary).collect();
+        // Always offer the configured model, even if discovery missed it.
+        if !models.iter().any(|m| m.id == model) {
+            models.insert(0, kaval_protocol::ModelSummary {
+                id: model,
+                provider: provider_name,
+                context_window: None,
+                tools: true,
+                parallel: true,
+                vision: false,
+                reasoning: false,
+                cost: "?".to_string(),
+            });
+        }
+        let _ = tx.send(kaval_protocol::Event::Models { models, stale: !fresh });
+    });
+}
+
 /// Forward an [`OpOutcome`] from the UI to the engine.
-fn dispatch(outcome: OpOutcome, engine: &engine::Engine) {
+///
+/// Host-local actions (the clipboard) are performed here; engine ops are
+/// forwarded on the ops channel.
+fn dispatch(outcome: OpOutcome, engine: &engine::Engine, app: &mut App) {
     let send = |op: Op| {
         if let Op::Approve { id, allow } = &op {
             info!("Approval: {} -> {}", id, allow);
@@ -727,23 +749,60 @@ fn dispatch(outcome: OpOutcome, engine: &engine::Engine) {
                 send(op);
             }
         }
+        OpOutcome::Local(LocalOp::Copy(text)) => match clipboard::copy(&text) {
+            Ok(()) => app.note(format!("copied {} characters", text.chars().count())),
+            Err(e) => app.note(format!("copy failed: {e}")),
+        },
+        OpOutcome::Local(LocalOp::Paste) => match clipboard::paste() {
+            Ok(text) if text.is_empty() => app.note("the clipboard is empty".to_string()),
+            Ok(text) => {
+                let count = text.chars().count();
+                app.insert_text(&text);
+                app.note(format!("pasted {count} characters"));
+            }
+            Err(e) => app.note(format!("paste failed: {e}")),
+        },
     }
+}
+
+/// Everything the TUI needs to start.
+struct TuiOptions {
+    /// The provider the session talks to.
+    provider: ProviderConfig,
+    /// The model the session talks to.
+    model: String,
+    /// A prompt to send as soon as the TUI opens.
+    initial_prompt: Option<String>,
+    /// Base URL override for the provider endpoint.
+    base_url: Option<String>,
+    /// The provider's API key (used to list its models).
+    api_key: String,
 }
 
 /// Run with TUI. The engine runs on its own task; the UI only exchanges
 /// `Op`/`Event` messages with it and never awaits a turn.
 async fn run_tui(
     agent_loop: AgentLoop,
-    provider: ProviderConfig,
-    model: String,
-    initial_prompt: Option<String>,
     jobs: Arc<JobManager>,
     job_rx: tokio::sync::broadcast::Receiver<kaval_jobs::CompletionEvent>,
+    opts: TuiOptions,
 ) -> anyhow::Result<()> {
+    let TuiOptions {
+        provider,
+        model,
+        initial_prompt,
+        base_url,
+        api_key,
+    } = opts;
     // Build the swarm grid panes from the engine's live agent roster before the
     // engine takes ownership of the loop.
     let roster = agent_loop.roster();
-    let (engine, engine_task) = engine::spawn(agent_loop, jobs, job_rx);
+    let (engine, engine_task) = engine::spawn(
+        agent_loop,
+        jobs,
+        job_rx,
+        engine::ProviderContext { base_url },
+    );
     let mut events_rx = engine.subscribe();
 
     // Announce the provider catalogue (with per-provider key status) once at
@@ -756,36 +815,21 @@ async fn run_tui(
 
     // Fill the model picker without blocking startup: discovery runs on its
     // own task and falls back to the bundled list (marked stale) on failure.
-    {
-        let tx = engine.events.clone();
-        let provider_name = provider.label().to_string();
-        tokio::spawn(async move {
-            let (infos, fresh) = match provider.model_kind() {
-                Some(kind) => kaval_providers::ModelLister::new().list(kind).await,
-                None => (Vec::new(), true),
-            };
-            let mut models: Vec<kaval_protocol::ModelSummary> =
-                infos.into_iter().map(model_summary).collect();
-            // Always offer the configured model, even if discovery missed it.
-            if !models.iter().any(|m| m.id == model) {
-                models.insert(0, kaval_protocol::ModelSummary {
-                    id: model,
-                    provider: provider_name,
-                    context_window: None,
-                    tools: true,
-                    parallel: true,
-                    vision: false,
-                    reasoning: false,
-                    cost: "?".to_string(),
-                });
-            }
-            let _ = tx.send(kaval_protocol::Event::Models { models, stale: !fresh });
-        });
-    }
+    refresh_models(
+        engine.events.clone(),
+        provider,
+        model.clone(),
+        api_key.clone(),
+    );
 
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -804,7 +848,21 @@ async fn run_tui(
         // Drain engine events without blocking.
         loop {
             match events_rx.try_recv() {
-                Ok(ev) => app.handle_event(ev),
+                Ok(ev) => {
+                    // A new provider means a new model list: fetch it so the
+                    // picker offers the models that provider actually has.
+                    if let kaval_protocol::Event::ProviderChanged { provider, model } = &ev {
+                        if let Ok(cfg) = ProviderConfig::from_str(provider) {
+                            refresh_models(
+                                engine.events.clone(),
+                                cfg,
+                                model.clone(),
+                                api_key.clone(),
+                            );
+                        }
+                    }
+                    app.handle_event(ev);
+                }
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
                 Err(_) => break,
             }
@@ -812,7 +870,9 @@ async fn run_tui(
 
         if event::poll(std::time::Duration::from_millis(10))? {
             match event::read()? {
-                CrosstermEvent::Mouse(mouse) => dispatch(app.handle_mouse(mouse), &engine),
+                CrosstermEvent::Mouse(mouse) => {
+                    dispatch(app.handle_mouse(mouse), &engine, &mut app)
+                }
                 CrosstermEvent::Key(key) => {
                     if matches!(key.code, crossterm::event::KeyCode::Char('c') | crossterm::event::KeyCode::Char('q')
                         if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL))
@@ -820,7 +880,12 @@ async fn run_tui(
                         let _ = engine.ops.try_send(Op::Cancel);
                         break 'ui;
                     }
-                    dispatch(app.handle_key(key), &engine);
+                    dispatch(app.handle_key(key), &engine, &mut app);
+                }
+                // A terminal paste arrives as one event, so a multi-line block
+                // lands in the prompt instead of being sent as many messages.
+                CrosstermEvent::Paste(text) => {
+                    app.insert_text(&text);
                 }
                 _ => {}
             }
@@ -842,7 +907,12 @@ async fn run_tui(
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), engine_task).await;
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
+    execute!(
+        terminal.backend_mut(),
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        DisableBracketedPaste
+    )?;
     terminal.show_cursor()?;
     Ok(())
 }
@@ -852,10 +922,9 @@ mod tests {
     use super::*;
     use kaval_jobs::CompletionEvent;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Mutex;
 
-    /// Serializes tests that mutate process-wide environment variables.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    /// The crate-wide lock for tests that move environment variables.
+    use crate::ENV_LOCK;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
     /// Fresh, isolated vault directory for a test.
@@ -962,9 +1031,44 @@ mod tests {
 
     #[test]
     fn unconfigured_launch_defaults_to_mock() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = temp_vault_dir();
+        std::env::set_var("KAVAL_VAULT_DIR", &dir);
+        std::env::set_var("KAVAL_VAULT_NO_KEYRING", "1");
+
         let (provider, model) = resolve_provider_and_model(None, None).unwrap();
         assert_eq!(provider, ProviderConfig::Mock);
         assert_eq!(model, "mock-model");
+
+        std::env::remove_var("KAVAL_VAULT_DIR");
+        std::env::remove_var("KAVAL_VAULT_NO_KEYRING");
+    }
+
+    #[test]
+    fn a_stored_key_makes_the_next_launch_use_that_provider() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = temp_vault_dir();
+        std::env::set_var("KAVAL_VAULT_DIR", &dir);
+        std::env::set_var("KAVAL_VAULT_NO_KEYRING", "1");
+
+        // No key yet: the mock keeps the TUI reachable.
+        assert_eq!(
+            resolve_provider_and_model(None, None).unwrap().0,
+            ProviderConfig::Mock
+        );
+
+        kaval_vault::Vault::open()
+            .unwrap()
+            .set("anthropic", "sk-vault-xyz")
+            .unwrap();
+
+        // The key in the vault is enough: the next launch talks to Anthropic.
+        let (provider, model) = resolve_provider_and_model(None, None).unwrap();
+        assert_eq!(provider, ProviderConfig::Anthropic);
+        assert_eq!(model, ProviderConfig::Anthropic.default_model());
+
+        std::env::remove_var("KAVAL_VAULT_DIR");
+        std::env::remove_var("KAVAL_VAULT_NO_KEYRING");
     }
 
     #[test]
@@ -975,9 +1079,11 @@ mod tests {
         assert_eq!(provider, ProviderConfig::Anthropic);
         assert_eq!(model, "claude-x");
 
-        // A real provider still needs an explicit model.
-        let err = resolve_provider_and_model(Some(ProviderConfig::Anthropic), None).unwrap_err();
-        assert!(err.to_string().contains("model not configured"));
+        // Without an explicit model the provider's default is used.
+        let (provider, model) = resolve_provider_and_model(Some(ProviderConfig::Anthropic), None)
+            .unwrap();
+        assert_eq!(provider, ProviderConfig::Anthropic);
+        assert_eq!(model, ProviderConfig::Anthropic.default_model());
     }
 
     #[test]

@@ -1,72 +1,124 @@
-//! Model picker with provider filter and capability columns (README section 5).
+//! Model picker: provider filter, capability columns, staleness marks.
 
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::layout;
+use crate::screens::{self, hint_bar, modal};
 use crate::state::ModelEntry;
 use crate::theme;
+use crate::wrap;
 
 /// Renders the model picker overlay.
 pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
-    let popup = layout::centered(area, 90, 70);
-    let stale = if app.models_stale { " stale" } else { "" };
-    let title = format!(" Models - fetched{} - type to filter ", stale);
-    let block = crate::screens::titled_block(&title);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let title = if app.models_stale {
+        "Models  ·  stale cache"
+    } else {
+        "Models"
+    };
+    let inner = modal(frame, area, 90, 74, title);
+    if inner.height == 0 {
+        return;
+    }
 
-    let providers = provider_line(app);
-    let mut lines: Vec<Line> = vec![Line::from(Span::styled(providers, theme::fg(theme::dim())))];
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    lines.push(providers_line(app));
+    lines.push(screens::rule(inner.width));
 
     let filter = app.model_filter.to_lowercase();
-    for m in &app.models {
+    let mut shown = 0usize;
+    for (i, model) in app.models.iter().enumerate() {
         if !filter.is_empty()
-            && !m.name.to_lowercase().contains(&filter)
-            && !m.provider.to_lowercase().contains(&filter)
+            && !model.name.to_lowercase().contains(&filter)
+            && !model.provider.to_lowercase().contains(&filter)
         {
             continue;
         }
-        lines.push(model_row(m));
+        shown += 1;
+        lines.push(model_row(model, i == 0));
     }
+    if shown == 0 {
+        lines.push(Line::from(Span::styled(
+            "no models match the filter",
+            theme::muted(),
+        )));
+    }
+
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Enter select  r refresh  p probe capabilities  k set key  f favorite",
-        theme::fg(theme::dim()),
-    )));
+    lines.push(hint_bar(&[
+        ("enter", "select"),
+        ("r", "refresh"),
+        ("p", "probe"),
+        ("k", "key"),
+        ("f", "favorite"),
+        ("esc", "close"),
+    ]));
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn provider_line(app: &crate::App) -> String {
+fn providers_line(app: &crate::App) -> Line<'static> {
     let mut seen: Vec<&str> = Vec::new();
-    for m in &app.models {
-        if !seen.contains(&m.provider.as_str()) {
-            seen.push(&m.provider);
+    for model in &app.models {
+        if !seen.contains(&model.provider.as_str()) {
+            seen.push(&model.provider);
         }
     }
-    let mut s = String::from("provider - all");
-    for p in seen {
-        s.push_str(&format!("  {p}"));
+    let mut spans = vec![
+        Span::styled(" all ", theme::chip(theme::accent())),
+        Span::raw(" "),
+    ];
+    for provider in seen {
+        spans.push(Span::styled(
+            format!(" {provider} "),
+            theme::soft_chip(theme::dim()),
+        ));
+        spans.push(Span::raw(" "));
     }
-    s
+    Line::from(spans)
 }
 
-fn model_row(m: &ModelEntry) -> Line<'static> {
-    let mark = |b: bool| if b { "Y" } else { "n" };
-    let stale = if m.stale { " stale" } else { "" };
+fn model_row(model: &ModelEntry, selected: bool) -> Line<'static> {
+    let pointer = if selected {
+        Span::styled(
+            format!("{} ", theme::glyph::POINTER),
+            theme::bold_fg(theme::accent()),
+        )
+    } else {
+        Span::raw("  ")
+    };
+    let dot = |on: bool| if on { "●" } else { "○" };
+    let caps = format!(
+        "tools {}  par {}  vis {}  think {}",
+        dot(model.tools),
+        dot(model.parallel),
+        dot(model.vision),
+        dot(model.think)
+    );
     Line::from(vec![
-        Span::styled(format!("* {:<20}", m.name), theme::fg(theme::accent())),
-        Span::raw(format!(" {:<12}", m.provider)),
-        Span::raw(format!(" {:<5}", m.context)),
-        Span::raw(format!(
-            " tools{} par{} vis{} think{} ",
-            mark(m.tools),
-            mark(m.parallel),
-            mark(m.vision),
-            mark(m.think)
-        )),
-        Span::styled(format!(" {:<6}{}", m.cost, stale), theme::fg(theme::dim())),
+        pointer,
+        Span::styled(
+            wrap::pad(&model.name, 20),
+            if selected {
+                theme::bold_fg(theme::text())
+            } else {
+                theme::body()
+            },
+        ),
+        Span::styled(format!(" {:<12}", model.provider), theme::muted()),
+        Span::styled(format!(" {:>5}  ", model.context), theme::muted()),
+        Span::styled(caps, theme::muted()),
+        Span::styled(
+            format!("  {}", model.cost),
+            theme::fg(if model.cost == "free" {
+                theme::success()
+            } else {
+                theme::warning()
+            }),
+        ),
+        Span::styled(
+            if model.stale { "  stale" } else { "" },
+            theme::fg(theme::danger()),
+        ),
     ])
 }

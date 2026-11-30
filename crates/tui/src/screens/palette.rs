@@ -1,12 +1,13 @@
-//! Command palette (README section 10).
+//! Command palette: type to filter, enter to run.
 
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::layout;
-use crate::theme;
+use crate::screens::{hint_bar, modal};
+use crate::theme::{self, glyph};
+use crate::wrap;
 
 /// A palette command entry.
 struct Cmd {
@@ -32,25 +33,78 @@ const COMMANDS: &[Cmd] = &[
 
 /// Renders the command palette overlay.
 pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
-    let popup = layout::centered(area, 70, 60);
-    let title = format!(" > {} ", app.palette_query);
-    let block = crate::screens::titled_block(&title);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
+    let inner = modal(frame, area, 70, 60, "Commands");
+    if inner.height == 0 {
+        return;
+    }
 
-    let q = app.palette_query.to_lowercase();
-    let mut lines: Vec<Line> = Vec::new();
-    for c in COMMANDS {
-        if !q.is_empty() && !c.name.contains(&q) && !c.desc.contains(&q) {
+    let query = Line::from(vec![
+        Span::styled(
+            format!("{} ", glyph::PROMPT),
+            theme::bold_fg(theme::accent()),
+        ),
+        Span::styled(
+            if app.palette_query.is_empty() {
+                "type a command".to_string()
+            } else {
+                app.palette_query.clone()
+            },
+            if app.palette_query.is_empty() {
+                theme::muted()
+            } else {
+                theme::body()
+            },
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(query),
+        Rect {
+            height: 1,
+            ..inner
+        },
+    );
+
+    let filter = app.palette_query.to_lowercase();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    // Query row + gap are already spent; leave one gap and one hint row below.
+    let max_rows = (inner.height as usize).saturating_sub(4);
+    for (i, cmd) in COMMANDS.iter().enumerate() {
+        if lines.len() >= max_rows {
+            break;
+        }
+        if !filter.is_empty()
+            && !cmd.name.to_lowercase().contains(&filter)
+            && !cmd.desc.to_lowercase().contains(&filter)
+        {
             continue;
         }
+        let pointer = if i == 0 {
+            Span::styled(
+                format!("{} ", glyph::POINTER),
+                theme::bold_fg(theme::accent()),
+            )
+        } else {
+            Span::raw("  ")
+        };
         lines.push(Line::from(vec![
-            Span::styled(format!("{:<10}", c.name), theme::fg(theme::accent())),
-            Span::styled(c.desc, theme::fg(theme::dim())),
+            pointer,
+            Span::styled(wrap::pad(cmd.name, 12), theme::fg(theme::accent())),
+            Span::styled(cmd.desc, theme::muted()),
         ]));
     }
     if lines.is_empty() {
-        lines.push(Line::from(Span::styled("(no matches)", theme::fg(theme::dim()))));
+        lines.push(Line::from(Span::styled(
+            "no matching commands",
+            theme::muted(),
+        )));
     }
-    frame.render_widget(Paragraph::new(lines), inner);
+    lines.push(Line::from(""));
+    lines.push(hint_bar(&[("enter", "run"), ("esc", "close")]));
+
+    let body = Rect {
+        y: inner.y + 2,
+        height: inner.height.saturating_sub(2),
+        ..inner
+    };
+    frame.render_widget(Paragraph::new(lines), body);
 }

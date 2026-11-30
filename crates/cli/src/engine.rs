@@ -274,6 +274,7 @@ pub(crate) fn provider_catalogue(vault: &Vault) -> Vec<ProviderInfo> {
         ("gemini", "Gemini"),
         ("openai_compatible", "OpenAI-compatible"),
         ("ollama", "Ollama (local)"),
+        ("exa", "Exa (web search)"),
         ("custom", "Custom"),
     ];
     CATALOGUE
@@ -352,6 +353,15 @@ fn apply_api_key(
             let _ = ev_tx.send(Event::Notice { text: e });
             return;
         }
+    }
+
+    // Search keys are not chat providers: storing the key is the whole job,
+    // because `web_search` reads it from the vault on every call.
+    if provider == "exa" {
+        let _ = ev_tx.send(Event::Notice {
+            text: "exa key saved — web_search is ready".to_string(),
+        });
+        return;
     }
 
     // Then switch the live session over to it.
@@ -547,6 +557,58 @@ mod tests {
         );
         assert!(agent.model().is_empty());
         assert!(matches!(rx.try_recv(), Ok(Event::Notice { .. })));
+
+        std::env::remove_var("KAVAL_VAULT_DIR");
+        std::env::remove_var("KAVAL_VAULT_NO_KEYRING");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storing_an_exa_key_keeps_the_chat_provider() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("kaval-exa-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::env::set_var("KAVAL_VAULT_DIR", &dir);
+        std::env::set_var("KAVAL_VAULT_NO_KEYRING", "1");
+
+        let mut agent = agent_without_provider(&dir);
+        let (tx, mut rx) = broadcast::channel(16);
+        apply_api_key(
+            &mut agent,
+            &tx,
+            "exa",
+            "exa-test-key",
+            &ProviderContext { base_url: None },
+        );
+
+        // The search key is stored and the chat provider is left alone.
+        let vault = Vault::open().expect("vault");
+        assert_eq!(
+            vault.get("exa").expect("get").as_deref(),
+            Some("exa-test-key")
+        );
+        assert!(
+            agent.providers().is_empty(),
+            "a search key must not add a chat provider"
+        );
+        let catalogue = provider_catalogue(&vault);
+        assert!(
+            catalogue.iter().any(|p| p.id == "exa" && p.has_key),
+            "the connect overlay learns the key is set"
+        );
+
+        let mut noticed = None;
+        while let Ok(ev) = rx.try_recv() {
+            if let Event::Notice { text } = ev {
+                noticed = Some(text);
+            }
+        }
+        let noticed = noticed.expect("a confirmation notice");
+        assert!(
+            noticed.contains("web_search"),
+            "unexpected notice: {noticed}"
+        );
 
         std::env::remove_var("KAVAL_VAULT_DIR");
         std::env::remove_var("KAVAL_VAULT_NO_KEYRING");

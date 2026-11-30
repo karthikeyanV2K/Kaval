@@ -251,8 +251,18 @@ async fn main() -> anyhow::Result<()> {
     let job_manager = Arc::new(JobManager::new(job_log_dir));
     let job_rx = job_manager.subscribe(); // before any job can spawn
 
-    // Create tool registry with built-in tools
-    let tool_registry = ToolsRegistry::with_job_manager(job_manager.clone());
+    // Create tool registry with built-in tools. The web-search key is read on
+    // every call, vault entry first and `EXA_API_KEY` second, so a key pasted
+    // into `/connect` starts working without restarting the session.
+    let mut tool_registry = ToolsRegistry::with_job_manager(job_manager.clone());
+    tool_registry.register(Arc::new(
+        kaval_tools::WebSearchTool::new().with_key_source(|| {
+            std::env::var(kaval_tools::web_search::API_KEY_ENV)
+                .ok()
+                .filter(|key| !key.trim().is_empty())
+                .or_else(|| kaval_vault::Vault::open().ok()?.get("exa").ok().flatten())
+        }),
+    ));
 
     // Create session event log
     let session_dir = dirs::data_local_dir()
@@ -1278,9 +1288,13 @@ mod tests {
 
         // Empty vault: the full catalogue is present and nothing is marked set.
         let cat = engine::provider_catalogue(&vault);
-        assert_eq!(cat.len(), 7);
+        // Seven chat providers plus the Exa search key.
+        assert_eq!(cat.len(), 8);
         assert!(cat.iter().all(|p| !p.has_key));
         assert!(cat.iter().any(|p| p.id == "groq" && p.label == "Groq"));
+        assert!(cat
+            .iter()
+            .any(|p| p.id == "exa" && p.label == "Exa (web search)"));
         assert!(cat
             .iter()
             .any(|p| p.id == "openai_compatible" && p.label == "OpenAI-compatible"));

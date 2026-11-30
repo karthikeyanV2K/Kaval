@@ -447,6 +447,20 @@ impl App {
         self.prompt_cursor = prev;
     }
 
+    fn delete_to_start(&mut self) {
+        self.leave_history();
+        let at = self.cursor();
+        self.prompt.replace_range(..at, "");
+        self.prompt_cursor = 0;
+    }
+
+    fn delete_to_end(&mut self) {
+        self.leave_history();
+        let at = self.cursor();
+        self.prompt.truncate(at);
+        self.prompt_cursor = at;
+    }
+
     fn cursor_left(&mut self) {
         self.prompt_cursor = self.prev_boundary();
     }
@@ -549,11 +563,16 @@ impl App {
                 }
             }
             Event::ApprovalNeeded { id, tool, summary } => {
+                let risk = if is_network_tool(&tool) {
+                    "network".to_string()
+                } else {
+                    "workspace".to_string()
+                };
                 self.approvals.push(ApprovalRequest {
                     id,
                     tool,
                     summary,
-                    risk: "workspace".to_string(),
+                    risk,
                     diff: None,
                 });
                 // A new request arrives ticked: the safe default is to let
@@ -818,7 +837,14 @@ impl App {
                 self.transcript.push(TranscriptLine::Note("cancelled".to_string()));
             }
             StopReason::Error(e) => {
-                self.error = Some(e);
+                // A rejected key is the most common first-run failure, so the
+                // statusline says where the fix lives instead of only quoting
+                // the provider's response.
+                self.error = Some(if looks_like_auth_error(&e) {
+                    format!("{e} — run /connect to set the API key")
+                } else {
+                    e
+                });
             }
             _ => {}
         }
@@ -998,6 +1024,14 @@ impl App {
                 self.delete_word_back();
                 OpOutcome::None
             }
+            Action::DeleteToStart if self.overlay == Overlay::None => {
+                self.delete_to_start();
+                OpOutcome::None
+            }
+            Action::DeleteToEnd if self.overlay == Overlay::None => {
+                self.delete_to_end();
+                OpOutcome::None
+            }
             Action::CursorLeft if self.overlay == Overlay::None => {
                 self.cursor_left();
                 OpOutcome::None
@@ -1019,7 +1053,9 @@ impl App {
             | Action::CursorWordLeft
             | Action::CursorWordRight
             | Action::Delete
-            | Action::DeleteWordBack => OpOutcome::None,
+            | Action::DeleteWordBack
+            | Action::DeleteToStart
+            | Action::DeleteToEnd => OpOutcome::None,
             Action::Up => {
                 self.move_selection(-1);
                 OpOutcome::None
@@ -1777,6 +1813,19 @@ fn wrap_index(index: usize, len: usize, delta: i32) -> usize {
     }
     let moved = index as i32 + delta;
     moved.rem_euclid(len as i32) as usize
+}
+
+/// `true` for tools that reach the network, so the approval modal can warn.
+fn is_network_tool(name: &str) -> bool {
+    matches!(name, "web_search" | "fetch" | "http") || name.starts_with("web_")
+}
+
+/// `true` when an error message looks like a missing or rejected API key.
+fn looks_like_auth_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    ["401", "403", "unauthorized", "invalid api key", "invalid_api_key", "no api key", "missing api key"]
+        .iter()
+        .any(|needle| lower.contains(needle))
 }
 
 /// `true` when `pos` lies inside `rect`.

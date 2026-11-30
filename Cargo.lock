@@ -1088,6 +1088,7 @@ dependencies = [
  "futures",
  "kaval-jobs",
  "kaval-protocol",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

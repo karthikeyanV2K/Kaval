@@ -9,11 +9,13 @@ pub mod edit_file;
 pub mod grep;
 pub mod read_file;
 pub mod shell;
+pub mod web_search;
 
 pub use edit_file::EditFileTool;
 pub use grep::GrepTool;
 pub use read_file::ReadFileTool;
 pub use shell::ShellTool;
+pub use web_search::WebSearchTool;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -201,6 +203,9 @@ impl Registry {
         reg.register(Arc::new(ReadFileTool::new()));
         reg.register(Arc::new(EditFileTool::new()));
         reg.register(Arc::new(GrepTool::new()));
+        // Keyed by `EXA_API_KEY` here; the CLI re-registers this tool with a
+        // vault-backed key source so `/connect` works without a restart.
+        reg.register(Arc::new(WebSearchTool::new()));
         reg
     }
 }
@@ -330,7 +335,10 @@ mod tests {
     #[tokio::test]
     async fn registry_resolves_builtins() {
         let reg = Registry::builtin();
-        assert_eq!(reg.names(), vec!["edit_file", "grep", "read_file", "shell"]);
+        assert_eq!(
+            reg.names(),
+            vec!["edit_file", "grep", "read_file", "shell", "web_search"]
+        );
         assert!(reg.resolve("shell").is_some());
         assert!(reg.resolve("nope").is_none());
     }

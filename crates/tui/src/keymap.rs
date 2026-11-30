@@ -57,8 +57,12 @@ pub enum Action {
     CursorWordLeft,
     /// Move the prompt cursor one word right (Ctrl+Right).
     CursorWordRight,
-    /// Delete the word before the cursor (Ctrl+Backspace).
+    /// Delete the word before the cursor (Ctrl+Backspace, Ctrl+W).
     DeleteWordBack,
+    /// Delete from the start of the prompt to the cursor (Ctrl+U).
+    DeleteToStart,
+    /// Delete from the cursor to the end of the prompt (Ctrl+K).
+    DeleteToEnd,
     /// Move up: prompt history, a list selection, or scrollback.
     Up,
     /// Move down: prompt history, a list selection, or scrollback.
@@ -120,6 +124,9 @@ pub fn map(key: KeyEvent, overlay_open: bool) -> Action {
             KeyCode::Left => Action::CursorWordLeft,
             KeyCode::Right => Action::CursorWordRight,
             KeyCode::Backspace => Action::DeleteWordBack,
+            KeyCode::Char('w') => Action::DeleteWordBack,
+            KeyCode::Char('u') => Action::DeleteToStart,
+            KeyCode::Char('k') => Action::DeleteToEnd,
             // Keep a direct way to jump the transcript without Home/End.
             KeyCode::Home => Action::ScrollTop,
             KeyCode::End => Action::ScrollEnd,

@@ -348,3 +348,41 @@ fn session_tree_reads_a_live_snapshot_at_80x24() {
     let bottom = rows.iter().rposition(|l| l.contains('╰')).expect("bottom");
     assert!(bottom - top < 8, "modal is {} rows tall\n{out}", bottom - top);
 }
+
+#[test]
+fn connect_overlay_lists_exa_and_its_key_page() {
+    use kaval_tui::app::Overlay;
+    let mut app = kaval_tui::App::new();
+    app.overlay = Overlay::Connect;
+    // The selected row shows where to create its key, so park on Exa.
+    app.connect_cursor = kaval_tui::screens::connect::catalogue()
+        .iter()
+        .position(|entry| entry.id == "exa")
+        .expect("Exa is in the catalogue");
+    let out = render_to_string(&app, 100, 30);
+    assert_frame_size(&out, 100, 30);
+    for needle in [
+        "Connect",
+        "Exa (web search)",
+        "not set",
+        "get a key: https://dashboard.exa.ai/api-keys",
+    ] {
+        assert!(out.contains(needle), "missing {needle}\n{out}");
+    }
+}
+
+#[test]
+fn connect_key_entry_is_masked_and_says_where_the_key_goes() {
+    use kaval_tui::app::Overlay;
+    use kaval_tui::state::ConnectState;
+    let mut app = kaval_tui::App::new();
+    app.overlay = Overlay::Connect;
+    app.connect = ConnectState::EnterKey {
+        provider: "exa".to_string(),
+        key: "secret-key".to_string(),
+    };
+    let out = render_to_string(&app, 100, 30);
+    assert!(out.contains("api key for Exa (web search)"), "{out}");
+    assert!(!out.contains("secret-key"), "the key must stay masked\n{out}");
+    assert!(out.contains("**********"), "ten masked characters\n{out}");
+}

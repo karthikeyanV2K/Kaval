@@ -1103,3 +1103,94 @@ fn session_tree_snapshot_nests_forks_and_marks_the_head() {
     assert!(!root.current);
     assert!(fork.outcome.as_deref().unwrap_or("").contains("cancelled"));
 }
+
+#[test]
+fn ctrl_w_deletes_the_word_before_the_cursor() {
+    let mut app = App::new();
+    app.insert_text("cargo test --lib");
+    app.handle_key(key(KeyCode::Char('w'), KeyModifiers::CONTROL));
+    assert_eq!(app.prompt, "cargo test ");
+}
+
+#[test]
+fn ctrl_u_and_ctrl_k_kill_to_the_prompt_edges() {
+    let mut app = App::new();
+    app.insert_text("alpha beta gamma");
+    // Put the cursor between "beta" and " gamma".
+    for _ in 0..6 {
+        app.handle_key(key(KeyCode::Left, KeyModifiers::NONE));
+    }
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    assert_eq!(app.prompt, "alpha beta");
+    app.handle_key(key(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    assert_eq!(app.prompt, "");
+    assert_eq!(app.prompt_cursor, 0);
+
+    app.insert_text("kept");
+    assert_eq!(app.prompt, "kept", "editing continues after a kill");
+}
+
+#[test]
+fn connect_flow_stores_the_exa_search_key() {
+    let mut app = App::new();
+    app.handle_action(keymap::Action::OpenConnect);
+    assert_eq!(app.overlay, Overlay::Connect);
+
+    // The catalogue lists chat providers and the search key; Exa is the last
+    // row before "Custom".
+    let exa = kaval_tui::screens::connect::catalogue()
+        .iter()
+        .position(|entry| entry.id == "exa")
+        .expect("Exa is in the catalogue");
+    for _ in 0..exa {
+        app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert!(
+        matches!(&app.connect, kaval_tui::state::ConnectState::EnterKey { provider, .. } if provider == "exa"),
+        "enter on Exa opens its key field: {:?}",
+        app.connect
+    );
+
+    for c in "exa-test-key".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    let outcome = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(
+        outcome,
+        OpOutcome::Send(Op::SetApiKey {
+            provider: "exa".to_string(),
+            api_key: "exa-test-key".to_string(),
+        })
+    );
+    assert_eq!(app.overlay, Overlay::None, "the overlay closes after storing");
+}
+
+#[test]
+fn web_search_approvals_are_tagged_as_network() {
+    let mut app = App::new();
+    app.handle_event(Event::ApprovalNeeded {
+        id: "1".to_string(),
+        tool: "web_search".to_string(),
+        summary: "rust async book".to_string(),
+    });
+    assert_eq!(app.approvals[0].risk, "network");
+    assert_eq!(app.overlay, Overlay::Approval);
+}
+
+#[test]
+fn an_auth_error_points_at_the_connect_flow() {
+    let mut app = App::new();
+    app.handle_event(Event::TurnComplete {
+        stop: StopReason::Error("401 Unauthorized: invalid api key".to_string()),
+    });
+    let err = app.error.expect("an error banner");
+    assert!(err.contains("/connect"), "error was {err:?}");
+
+    // A plain failure is quoted without the key advice.
+    let mut app = App::new();
+    app.handle_event(Event::TurnComplete {
+        stop: StopReason::Error("provider 500".to_string()),
+    });
+    assert_eq!(app.error.as_deref(), Some("provider 500"));
+}

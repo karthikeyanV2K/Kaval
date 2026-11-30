@@ -80,7 +80,7 @@ crates/
   core/        cancellation, approvals, parallel scheduler, shared types
   cli/         entry point: engine task (engine.rs), agent loop, config
   providers/   wire adapters (OpenAI Chat/Responses, Anthropic, Gemini, ...)
-  tools/       Tool trait + builtins (shell, edit, grep, ...)
+  tools/       Tool trait + builtins (shell, edit, grep, web_search, ...)
   sandbox/     Landlock+seccomp / Seatbelt / restricted token
   jobs/        background job registry and completion events
   tui/         Ratatui frontend
@@ -526,12 +526,13 @@ Columns come from the provider's model list plus a cached capability probe. A fa
 | Alt+C | Context inspector |
 | Alt+B | Session tree |
 | / | Command palette (on an empty prompt) |
-| /connect | Add an API key (switches the live provider) |
+| /connect | Add an API key (chat providers switch live; Exa enables `web_search`) |
 | /copy | Copy the last reply to the clipboard |
 | /paste | Paste the clipboard into the prompt |
 | Ctrl+M | Model picker |
 | Ctrl+V | Paste the clipboard into the prompt |
 | Ctrl+Y | Copy the last reply to the clipboard |
+| Ctrl+U / Ctrl+K / Ctrl+W | Prompt: delete to the start / to the end / the previous word |
 | Tab | Mode: plan, edit, auto (main view) / focus next pane (swarm view) |
 | Esc | Cancel the turn (cancels the whole tool tree) |
 | Shift+Tab | Focus previous pane (swarm view) |
@@ -594,3 +595,14 @@ Size rules: ≥140 cols and ≥36 rows → 2×2 grid · 100–139 cols → 1 tal
 What each pane shows: a header (name, state, progress, worktree); the last N lines of that agent's stream (tool calls, diffs, short job-output tail); a footer (tokens vs budget, iteration count, cost meter). Nothing else — full detail is one `z` away.
 
 Grid drawbacks: at 4 panes each gets ~5–6 lines at 36 rows (status, not code) · steering one pane costs an extra LLM call and may fight the lead's plan · four spinners redrawing is the heaviest case (keep 30 fps, redraw only changed panes) · parallel agents editing the same files conflict, so each builder needs its own worktree and a one-file-one-owner rule.
+### 15. Web search and API keys
+
+`tools/web_search` calls Exa's `/search` endpoint and returns up to ten pages, each with its title, URL and at most three highlights. It is read-only and concurrency-safe, so several searches can run in one wave; results are untrusted text like any other tool output.
+
+The `/connect` overlay is the single key flow:
+
+- The catalogue lists the chat providers plus `Exa (web search)`, with `✓ set` / `· not set` read from the vault rather than guessed.
+- Enter on a row opens a masked field; `Ctrl+V` pastes, Enter stores, Esc steps back. The key is never shown again, never written to the session log, and lives in the OS keyring (or the encrypted-file fallback).
+- A chat provider's key switches the live session to that provider and takes its default model if none was chosen. The Exa key only enables `web_search`: the tool reads the vault entry on every call, so a key added mid-session works on the next search.
+- Environment fallback: `EXA_API_KEY` for search, the provider's usual variable for chat models.
+- A turn that fails with 401/403/invalid-key prints `— run /connect to set the API key` in the statusline, so the fix is one keystroke away.

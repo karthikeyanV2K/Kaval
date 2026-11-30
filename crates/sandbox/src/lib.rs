@@ -71,7 +71,11 @@ pub trait Sandbox: Send + Sync {
     fn wrap(&self, cmd: &mut Command) -> Result<()>;
     /// Guard a filesystem path against the policy.
     fn check(&self, path: &Path) -> Result<()> {
-        check_path(self.mode(), self.workspace(), path)
+        check_path_with(self.mode(), self.workspace(), self.extra_writable(), path)
+    }
+    /// Extra directories (beyond the workspace) that writes may touch.
+    fn extra_writable(&self) -> &[PathBuf] {
+        &[]
     }
 }
 
@@ -82,6 +86,16 @@ pub trait Sandbox: Send + Sync {
 ///   writes).
 /// * [`SandboxMode::WorkspaceWrite`] allows paths lexically inside `workspace`.
 pub fn check_path(mode: SandboxMode, workspace: &Path, path: &Path) -> Result<()> {
+    check_path_with(mode, workspace, &[], path)
+}
+
+/// [`check_path`] with extra writable directories allowed beside the workspace.
+pub fn check_path_with(
+    mode: SandboxMode,
+    workspace: &Path,
+    extra: &[PathBuf],
+    path: &Path,
+) -> Result<()> {
     match mode {
         SandboxMode::FullAccess => Ok(()),
         SandboxMode::ReadOnly => Err(SandboxError::ReadOnlyDenied {
@@ -90,7 +104,7 @@ pub fn check_path(mode: SandboxMode, workspace: &Path, path: &Path) -> Result<()
         SandboxMode::WorkspaceWrite => {
             let ws = normalize(workspace);
             let p = normalize(path);
-            if p.starts_with(&ws) {
+            if p.starts_with(&ws) || extra.iter().any(|e| p.starts_with(normalize(e))) {
                 Ok(())
             } else {
                 Err(SandboxError::OutsideWorkspace {
@@ -124,9 +138,23 @@ fn normalize(path: &Path) -> PathBuf {
 
 /// Construct the platform backend for `mode` rooted at `workspace`.
 pub fn create(mode: SandboxMode, workspace: impl Into<PathBuf>) -> Box<dyn Sandbox> {
+    create_with(mode, workspace, Vec::new())
+}
+
+/// Like [`create`], also allowing writes under `extra` (e.g. `/tmp`).
+///
+/// Enforced by the Linux (Landlock) backend and the path guard. The macOS,
+/// Windows and no-op backends do not apply `extra` yet.
+pub fn create_with(
+    mode: SandboxMode,
+    workspace: impl Into<PathBuf>,
+    extra: Vec<PathBuf>,
+) -> Box<dyn Sandbox> {
     let ws = workspace.into();
     #[cfg(target_os = "linux")]
-    return Box::new(LinuxSandbox::new(mode, ws));
+    return Box::new(LinuxSandbox::new(mode, ws).with_extra_writable(extra));
+    #[cfg(not(target_os = "linux"))]
+    let _ = &extra;
     #[cfg(target_os = "macos")]
     return Box::new(MacosSandbox::new(mode, ws));
     #[cfg(target_os = "windows")]
@@ -144,16 +172,26 @@ mod imp {
     pub struct LinuxSandbox {
         mode: SandboxMode,
         workspace: PathBuf,
+        extra: Vec<PathBuf>,
     }
 
     impl LinuxSandbox {
         /// Build a Linux sandbox.
         pub fn new(mode: SandboxMode, workspace: PathBuf) -> Self {
-            Self { mode, workspace }
+            Self { mode, workspace, extra: Vec::new() }
+        }
+
+        /// Also allow writes under these directories.
+        pub fn with_extra_writable(mut self, extra: Vec<PathBuf>) -> Self {
+            self.extra = extra;
+            self
         }
     }
 
     impl Sandbox for LinuxSandbox {
+        fn extra_writable(&self) -> &[PathBuf] {
+            &self.extra
+        }
         fn mode(&self) -> SandboxMode {
             self.mode
         }
@@ -164,10 +202,11 @@ mod imp {
             use std::os::unix::process::CommandExt;
             let mode = self.mode;
             let ws = self.workspace.clone();
+            let extra = self.extra.clone();
             // SAFETY: the closure only performs async-signal-safe syscalls.
             unsafe {
                 cmd.pre_exec(move || {
-                    apply_landlock(mode, &ws)
+                    apply_landlock(mode, &ws, &extra)
                         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
                     Ok(())
                 });
@@ -243,7 +282,11 @@ mod imp {
     /// Confine writes. Fails closed: if Landlock is available (ABI >= 1) but
     /// cannot be applied, the command is NOT run unconfined. Only a kernel
     /// without Landlock falls back to the portable path guard.
-    fn apply_landlock(mode: SandboxMode, workspace: &Path) -> std::result::Result<(), String> {
+    fn apply_landlock(
+        mode: SandboxMode,
+        workspace: &Path,
+        extra: &[PathBuf],
+    ) -> std::result::Result<(), String> {
         if mode == SandboxMode::FullAccess {
             return Ok(());
         }
@@ -267,6 +310,9 @@ mod imp {
         }
         if mode == SandboxMode::WorkspaceWrite {
             allow_path(fd, workspace, WRITE_ACCESS)?;
+            for dir in extra {
+                allow_path(fd, dir, WRITE_ACCESS)?;
+            }
         }
         // Harmless device sinks every shell needs (`> /dev/null`, entropy).
         for dev in ["/dev/null", "/dev/zero", "/dev/tty", "/dev/urandom", "/dev/random"] {
@@ -709,5 +755,39 @@ mod tests {
             sb.check(&outside),
             Err(SandboxError::OutsideWorkspace { .. })
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extra_writable_path_is_granted_and_nothing_else_opens() {
+        let env = SandboxEnv::create().expect("create sandbox env");
+        let base = std::env::temp_dir().join(format!("kaval-extra-{}", std::process::id()));
+        let granted = base.join("granted");
+        let other = base.join("other");
+        std::fs::create_dir_all(&granted).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let sb = LinuxSandbox::new(SandboxMode::WorkspaceWrite, env.workspace().to_path_buf())
+            .with_extra_writable(vec![granted.clone()]);
+
+        // Portable guard: granted dir allowed, sibling denied.
+        assert!(sb.check(&granted.join("f")).is_ok());
+        assert!(matches!(
+            sb.check(&other.join("f")),
+            Err(SandboxError::OutsideWorkspace { .. })
+        ));
+
+        if super::imp::landlock_abi() >= 1 {
+            for (dir, expect) in [(&granted, "hi"), (&other, "")] {
+                let target = dir.join("f");
+                let mut cmd = Command::new("sh");
+                cmd.arg("-c").arg(format!("printf hi > \"{}\"", target.display()));
+                sb.wrap(&mut cmd).expect("wrap must succeed");
+                let _ = cmd.status();
+                let got = std::fs::read_to_string(&target).unwrap_or_default();
+                assert_eq!(got, expect, "write to {} under Landlock", dir.display());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

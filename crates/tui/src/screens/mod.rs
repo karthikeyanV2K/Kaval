@@ -204,6 +204,20 @@ pub fn modal(
     inner
 }
 
+/// Like [`modal`], but as tall as `content_rows` needs (plus the border),
+/// capped at 90% of the screen, so a short dialog is not a screen-sized box.
+pub fn modal_fit(
+    frame: &mut Frame,
+    area: Rect,
+    percent_x: u16,
+    content_rows: u16,
+    title: impl Into<String>,
+) -> Rect {
+    let h = area.height.max(1) as u32;
+    let percent_y = (((content_rows as u32 + 2) * 100 + h - 1) / h).clamp(10, 90) as u16;
+    modal(frame, area, percent_x, percent_y, title)
+}
+
 /// Paints the page background across `area`.
 pub fn canvas(frame: &mut Frame, area: Rect) {
     fill(frame, area, theme::canvas());

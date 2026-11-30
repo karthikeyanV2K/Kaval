@@ -144,3 +144,27 @@ fn multiline_tool_output_is_one_summary_row() {
     assert!(out.contains("first hit"), "{out}");
     assert_eq!(out.lines().filter(|l| l.contains("grep")).count(), 1, "{out}");
 }
+
+#[test]
+fn approval_modal_is_sized_to_its_content() {
+    let app = mock::approval_app();
+    let out = render_to_string(&app, 100, 40);
+    let top = out.lines().position(|l| l.contains("Approve")).expect("title");
+    let bottom = out.lines().collect::<Vec<_>>().iter().rposition(|l| l.contains('╰')).expect("bottom border");
+    assert!(bottom - top < 14, "modal is {} rows tall\n{out}", bottom - top);
+}
+
+#[test]
+fn empty_jobs_and_sessions_explain_themselves() {
+    use kaval_tui::app::Overlay;
+    let mut app = kaval_tui::App::new();
+    app.overlay = Overlay::Jobs;
+    let out = render_to_string(&app, 100, 30);
+    assert!(out.contains("no background jobs yet"), "{out}");
+    assert!(out.contains("in the background"), "{out}");
+
+    let mut app = kaval_tui::App::new();
+    app.overlay = Overlay::SessionTree;
+    let out = render_to_string(&app, 100, 30);
+    assert!(out.contains("no sessions"), "{out}");
+}

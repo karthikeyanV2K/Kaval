@@ -23,7 +23,7 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
     screens::fill(frame, heading_area, theme::bar());
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(format!("{:<7}", "pid"), theme::bold_fg(theme::dim())),
+            Span::styled(format!("{:<8}", "job"), theme::bold_fg(theme::dim())),
             Span::styled(format!("{:<26}", "command"), theme::bold_fg(theme::dim())),
             Span::styled(format!("{:<14}", "state"), theme::bold_fg(theme::dim())),
             Span::styled(format!("{:<8}", "age"), theme::bold_fg(theme::dim())),
@@ -45,7 +45,7 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
             .map(|c| c.to_string())
             .unwrap_or_else(|| "—".to_string());
         lines.push(Line::from(vec![
-            Span::styled(format!("{:<7}", job.display_id()), theme::fg(color)),
+            Span::styled(format!("{:<8}", job.display_id()), theme::fg(color)),
             Span::styled(
                 format!("{:<26}", wrap::truncate(&job.command, 25)),
                 theme::body(),
@@ -67,7 +67,11 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
     }
     if lines.is_empty() {
         lines.push(Line::from(Span::styled(
-            "no background jobs",
+            "no background jobs yet",
+            theme::muted(),
+        )));
+        lines.push(Line::from(Span::styled(
+            "ask kaval to run something long (a build, a test suite) in the background",
             theme::muted(),
         )));
     }

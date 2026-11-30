@@ -19,7 +19,7 @@ use kaval_providers::{
     adapters::{Anthropic, Gemini, OpenAiChat},
     provider::Provider,
 };
-use kaval_sandbox::{create as create_sandbox};
+use kaval_sandbox::create_with as create_sandbox;
 use kaval_session::EventLog;
 use kaval_subagents::{AgentSpec, Limits, PlanGate, Role, Swarm};
 use kaval_tools::Registry as ToolsRegistry;
@@ -59,6 +59,10 @@ struct Args {
     /// Override sandbox mode (read_only, workspace_write, full_access)
     #[arg(long, env = "KAVAL_SANDBOX_MODE")]
     sandbox_mode: Option<String>,
+
+    /// Extra directory shell commands may write to (repeatable), e.g. --writable-path /tmp
+    #[arg(long = "writable-path", env = "KAVAL_WRITABLE_PATHS", value_delimiter = ':')]
+    writable_paths: Vec<PathBuf>,
 
     /// Maximum agents in swarm (default 1 = lead only; N>1 spawns builders/reviewer, each a provider call stream + git worktree)
     #[arg(long, env = "KAVAL_MAX_AGENTS")]
@@ -181,6 +185,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(s) = args.sandbox_mode {
         config.sandbox_mode = Some(s.parse()?);
     }
+    if !args.writable_paths.is_empty() {
+        config.writable_paths = Some(args.writable_paths);
+    }
     if let Some(a) = args.max_agents {
         config.max_agents = Some(a);
     }
@@ -211,7 +218,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Create sandbox
     let workspace = std::env::current_dir()?;
-    let sandbox = create_sandbox(sandbox_mode.into(), &workspace);
+    let writable = sanitize_writable_paths(config.writable_paths.clone().unwrap_or_default());
+    let sandbox = create_sandbox(sandbox_mode.into(), &workspace, writable);
 
     // Create job manager
     let job_log_dir = dirs::data_local_dir()
@@ -861,6 +869,33 @@ mod tests {
         std::env::remove_var("KAVAL_VAULT_DIR");
         std::env::remove_var("KAVAL_VAULT_NO_KEYRING");
     }
+}
+
+/// Keeps only writable-path entries that are safe and usable.
+///
+/// Landlock cannot grant a path that does not exist, and a grant of `/` would
+/// switch the write confinement off, so both are dropped with a warning.
+fn sanitize_writable_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths
+        .into_iter()
+        .filter_map(|p| {
+            if p.parent().is_none() {
+                tracing::warn!("ignoring writable path {}: refusing to open the whole filesystem", p.display());
+                return None;
+            }
+            match p.canonicalize() {
+                Ok(c) if c.parent().is_some() => Some(c),
+                Ok(_) => {
+                    tracing::warn!("ignoring writable path {}: resolves to the filesystem root", p.display());
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("ignoring writable path {}: {e}", p.display());
+                    None
+                }
+            }
+        })
+        .collect()
 }
 
 /// Maps a discovered model to the protocol's picker row.

@@ -139,6 +139,9 @@ pub struct Config {
     pub max_agents: Option<usize>,
     pub token_budget: Option<u64>,
     pub approval_timeout_secs: Option<u64>,
+    /// Extra directories shell commands may write to under `workspace_write`
+    /// (e.g. `["/tmp"]`). Linux only for now.
+    pub writable_paths: Option<Vec<std::path::PathBuf>>,
 }
 
 impl Config {

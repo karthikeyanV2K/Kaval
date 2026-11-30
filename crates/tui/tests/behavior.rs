@@ -15,6 +15,24 @@ fn key(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
 }
 
 #[test]
+fn key_release_does_not_type_the_character_twice() {
+    // Windows reports both a press and a release for every key. Only the press
+    // may insert text, otherwise typing "a" yields "aa".
+    let mut app = App::new();
+    app.handle_key(KeyEvent::new_with_kind(
+        KeyCode::Char('a'),
+        KeyModifiers::NONE,
+        crossterm::event::KeyEventKind::Press,
+    ));
+    app.handle_key(KeyEvent::new_with_kind(
+        KeyCode::Char('a'),
+        KeyModifiers::NONE,
+        crossterm::event::KeyEventKind::Release,
+    ));
+    assert_eq!(app.prompt, "a");
+}
+
+#[test]
 fn text_delta_accumulates_into_one_assistant_line() {
     let mut app = App::new();
     app.handle_event(Event::TextDelta { text: "Hello ".into() });

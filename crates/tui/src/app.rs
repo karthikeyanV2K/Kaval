@@ -684,6 +684,11 @@ impl App {
     /// When the approval modal is open, `y` approves and `n` denies every
     /// pending request, closing the modal.
     pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> OpOutcome {
+        // Windows reports a release event after every press. Acting on both
+        // would insert each character twice and fire every hotkey twice.
+        if key.kind == crossterm::event::KeyEventKind::Release {
+            return OpOutcome::None;
+        }
         if self.overlay == Overlay::Approval {
             match key.code {
                 crossterm::event::KeyCode::Char('y') => return self.resolve_approvals(true),

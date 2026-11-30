@@ -278,3 +278,18 @@ fn truncate(text: &str) -> String {
 fn _role_marker(role: Role) -> &'static str {
     role_str(role)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_message_serializes_tool_use_id() {
+        let message = Message::tool("toolu_42", "result text");
+        let value = wire_message(&message);
+        assert_eq!(value["role"], "user");
+        assert_eq!(value["content"][0]["type"], "tool_result");
+        assert_eq!(value["content"][0]["tool_use_id"], "toolu_42");
+        assert_eq!(value["content"][0]["content"], "result text");
+    }
+}

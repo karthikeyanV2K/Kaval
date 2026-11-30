@@ -22,7 +22,13 @@ use crate::App;
 
 /// Renders the main (single-agent) screen.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
-    let bands = layout::main_bands(area, app.dock);
+    let content_rows = if app.dock == DockState::Expanded {
+        // +2 for the panel border.
+        dock_lines(app, area.width.saturating_sub(2)).len() as u16 + 2
+    } else {
+        0
+    };
+    let bands = layout::main_bands_fit(area, app.dock, content_rows);
     canvas(frame, area);
     render_header(app, frame, bands.header);
     render_transcript(app, frame, bands.transcript);
@@ -71,6 +77,21 @@ fn render_transcript(app: &App, frame: &mut Frame, area: Rect) {
 
     let visible: Vec<Line<'static>> = lines.into_iter().skip(start).take(height).collect();
     frame.render_widget(Paragraph::new(visible), area);
+
+    // Scrolled back: say how to get back to the live tail.
+    if app.scroll > 0 && total > height {
+        let hint = " ↓ End: follow ";
+        let w = hint.chars().count() as u16;
+        if area.width > w + 2 {
+            let r = Rect {
+                x: area.x + area.width - w - 2,
+                y: area.y + area.height - 1,
+                width: w,
+                height: 1,
+            };
+            frame.render_widget(Paragraph::new(Span::styled(hint, theme::chip(theme::accent()))), r);
+        }
+    }
 
     if total > height {
         let mut state = ScrollbarState::new(total).position(start);
@@ -138,7 +159,7 @@ fn transcript_lines(app: &App, width: usize) -> Vec<Line<'static>> {
                 push_body(&mut lines, text, width, theme::fg(theme::text()));
                 lines.push(Line::from(""));
             }
-            TranscriptLine::ToolRunning { name, detail } => {
+            TranscriptLine::ToolRunning { name, detail, .. } => {
                 let head = format!("  {} {name}", theme::spinner(app.tick));
                 let used = head.chars().count() + 2;
                 lines.push(Line::from(vec![
@@ -210,15 +231,16 @@ fn render_compact_dock(app: &App, frame: &mut Frame, area: Rect) {
         .iter()
         .find(|j| matches!(j.state, kaval_protocol::JobState::Running));
     let job_str = job
-        .map(|j| format!("{} {}  pid {}", theme::spinner(app.tick), j.command, j.pid))
+        .map(|j| format!("{} {}  {}", theme::spinner(app.tick), j.display_id(), j.command))
         .unwrap_or_else(|| "no jobs".to_string());
     let poll = match job {
         Some(j) => format!(
-            "poll #7  {:02}:{:02}  running",
+            "polling {}  {:02}:{:02}",
+            j.display_id(),
             j.age_secs / 60,
             j.age_secs % 60
         ),
-        None => "poll  idle".to_string(),
+        None => "polling  idle".to_string(),
     };
 
     let row1 = screens::bar_line(
@@ -250,7 +272,22 @@ fn render_expanded_dock(app: &App, frame: &mut Frame, area: Rect) {
     if inner.height == 0 {
         return;
     }
-    let body_width = inner.width;
+    let lines = dock_lines_fit(app, inner.width, inner.height as usize);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Body of the expanded dock: tasks, activity (only while a tool runs), jobs, poll.
+fn dock_lines(app: &App, body_width: u16) -> Vec<Line<'static>> {
+    dock_lines_fit(app, body_width, usize::MAX)
+}
+
+/// Dock body limited to `max_rows`.
+///
+/// Durable state (tasks, jobs) is placed first and the ephemeral activity
+/// strip last, so a short terminal drops whole sections instead of clipping a
+/// section header in half. At 80x24 the dock gets 8 rows, which is enough for
+/// the task list and the job row but not for the activity strip.
+fn dock_lines_fit(app: &App, body_width: u16, max_rows: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     if app.todos.is_empty() {
@@ -288,39 +325,18 @@ fn render_expanded_dock(app: &App, frame: &mut Frame, area: Rect) {
         }
     }
 
-    if !app.transcript.is_empty() {
-        if !lines.is_empty() {
-            lines.push(rule(body_width));
-        }
-        lines.push(section("ACTIVITY", "recent"));
-        for entry in app.transcript.iter().rev().take(3).rev() {
-            let (mark, color, text) = match entry {
-                TranscriptLine::ToolDone { name, detail } => {
-                    (glyph::DONE, theme::success(), format!("{name}  {detail}"))
-                }
-                TranscriptLine::ToolRunning { name, detail } => (
-                    theme::spinner(app.tick),
-                    theme::accent(),
-                    format!("{name}  {detail}"),
-                ),
-                TranscriptLine::User(t) => (glyph::YOU, theme::accent(), t.clone()),
-                TranscriptLine::Assistant(t) => (glyph::AGENT, theme::accent(), t.clone()),
-                TranscriptLine::Plan(t) => (glyph::PLAN, theme::warning(), t.clone()),
-                TranscriptLine::Note(t) => (glyph::BULLET, theme::dim(), t.clone()),
-            };
-            lines.push(Line::from(vec![
-                Span::styled(format!(" {mark} "), theme::fg(color)),
-                Span::styled(
-                    wrap::one_line(&text, (body_width as usize).saturating_sub(4)),
-                    theme::muted(),
-                ),
-            ]));
-        }
-    }
-
     if !app.jobs.is_empty() {
-        if !lines.is_empty() {
+        // The rule is a separator, not content: give it up before giving up
+        // the job row on a short dock.
+        let sep = usize::from(!lines.is_empty());
+        let with_rule = lines.len() + sep + 1 + app.jobs.len();
+        let show = with_rule <= max_rows || lines.len() + 1 + app.jobs.len() <= max_rows;
+        if show && with_rule <= max_rows {
             lines.push(rule(body_width));
+        }
+        if !show {
+            lines.truncate(max_rows);
+            return lines;
         }
         lines.push(section(
             "JOBS",
@@ -332,10 +348,21 @@ fn render_expanded_dock(app: &App, frame: &mut Frame, area: Rect) {
                 kaval_protocol::JobState::Completed { .. } => theme::success(),
                 kaval_protocol::JobState::Failed { .. } => theme::danger(),
             };
+            // Only a running job animates; a finished one shows its outcome.
+            let mark = match job.state {
+                kaval_protocol::JobState::Running => theme::spinner(app.tick),
+                // `state_label` already carries the outcome glyph.
+                _ => " ",
+            };
             lines.push(Line::from(vec![
-                Span::styled(format!(" {} ", theme::spinner(app.tick)), theme::fg(color)),
+                Span::styled(format!(" {mark} "), theme::fg(color)),
+                Span::styled(format!("{}  ", job.display_id()), theme::fg(color)),
                 Span::styled(
-                    wrap::truncate(&job.command, (body_width as usize).saturating_sub(24)),
+                    if job.command == job.id {
+                        String::new()
+                    } else {
+                        wrap::truncate(&job.command, (body_width as usize).saturating_sub(34))
+                    },
                     theme::body(),
                 ),
                 Span::styled(format!("  {}", job.state_label()), theme::fg(color)),
@@ -347,29 +374,74 @@ fn render_expanded_dock(app: &App, frame: &mut Frame, area: Rect) {
         }
     }
 
+    // The poll line repeats the running job's id and age, so it is the first
+    // thing to give up when the dock is short.
     if let Some(job) = app
         .jobs
         .iter()
         .find(|j| matches!(j.state, kaval_protocol::JobState::Running))
     {
-        if !lines.is_empty() {
-            lines.push(rule(body_width));
-        }
-        lines.push(Line::from(vec![
-            Span::styled("POLL", theme::bold_fg(theme::accent())),
-            Span::styled(
-                format!(
-                    "  #7  {:02}:{:02}  pid {} running",
-                    job.age_secs / 60,
-                    job.age_secs % 60,
-                    job.pid
+        if lines.len() + 2 <= max_rows {
+            if !lines.is_empty() {
+                lines.push(rule(body_width));
+            }
+            lines.push(Line::from(vec![
+                Span::styled("POLL", theme::bold_fg(theme::accent())),
+                Span::styled(
+                    format!(
+                        "  polling {}  {:02}:{:02}",
+                        job.display_id(),
+                        job.age_secs / 60,
+                        job.age_secs % 60,
+                    ),
+                    theme::muted(),
                 ),
-                theme::muted(),
-            ),
-        ]));
+            ]));
+        }
     }
 
-    frame.render_widget(Paragraph::new(lines), inner);
+    // Finished calls already appear in the transcript; the strip only earns
+    // its rows while a tool is actually running, and only when they are left
+    // over after the task list and the jobs.
+    let tool_running = app
+        .transcript
+        .iter()
+        .any(|l| matches!(l, TranscriptLine::ToolRunning { .. }));
+    if tool_running {
+        let recent: Vec<&TranscriptLine> = app.transcript.iter().rev().take(3).rev().collect();
+        if !recent.is_empty() && lines.len() + 2 + recent.len() <= max_rows {
+            if !lines.is_empty() {
+                lines.push(rule(body_width));
+            }
+            lines.push(section("ACTIVITY", "recent"));
+            for entry in recent {
+                let (mark, color, text) = match entry {
+                    TranscriptLine::ToolDone { name, detail } => {
+                        (glyph::DONE, theme::success(), format!("{name}  {detail}"))
+                    }
+                    TranscriptLine::ToolRunning { name, detail, .. } => (
+                        theme::spinner(app.tick),
+                        theme::accent(),
+                        format!("{name}  {detail}"),
+                    ),
+                    TranscriptLine::User(t) => (glyph::YOU, theme::accent(), t.clone()),
+                    TranscriptLine::Assistant(t) => (glyph::AGENT, theme::accent(), t.clone()),
+                    TranscriptLine::Plan(t) => (glyph::PLAN, theme::warning(), t.clone()),
+                    TranscriptLine::Note(t) => (glyph::BULLET, theme::dim(), t.clone()),
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {mark} "), theme::fg(color)),
+                    Span::styled(
+                        wrap::one_line(&text, (body_width as usize).saturating_sub(4)),
+                        theme::muted(),
+                    ),
+                ]));
+            }
+        }
+    }
+
+    lines.truncate(max_rows);
+    lines
 }
 
 fn timeline_bar(done: usize, total: usize) -> String {

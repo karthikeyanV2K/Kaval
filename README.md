@@ -6,8 +6,12 @@ Ratatui TUI with split panes. Target: the things Claude Code does not give you
 (event-driven wakeups, shared task graph, context inspector, branching, replay,
 budgets, verifier loops).
 
-Status: plan only. Nothing implemented yet. Rows marked (mine) are general
-knowledge, not verified against sources.
+Status: engine/UI split implemented over a channel-based Op/Event protocol, with
+a parallel scheduler, streaming events, approvals, a swarm grid, and an OS
+sandbox. Remaining gaps: real-provider live test pending, per-token streaming
+from real providers, and the phase 6+ items (context inspector, branching,
+replay, budgets). Rows marked (mine) are general knowledge, not verified against
+sources.
 
 ---
 

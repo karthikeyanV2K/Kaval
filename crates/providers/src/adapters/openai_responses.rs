@@ -245,3 +245,18 @@ fn parse_delta(value: &Value) -> Option<StreamEvent> {
 fn truncate(text: &str) -> String {
     text.chars().take(500).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_message_serializes_call_id() {
+        let message = Message::tool("call_42", "result text");
+        let req = ChatRequest::new("gpt-4o").with_message(message);
+        let body = build_body(&req, false);
+        assert_eq!(body["input"][0]["type"], "function_call_output");
+        assert_eq!(body["input"][0]["call_id"], "call_42");
+        assert_eq!(body["input"][0]["output"], "result text");
+    }
+}

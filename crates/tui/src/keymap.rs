@@ -19,6 +19,8 @@ pub enum Action {
     OpenPalette,
     /// Open the model picker (Ctrl+M).
     OpenModelPicker,
+    /// Open the provider-connection (API key) overlay (`/connect`).
+    OpenConnect,
     /// Focus next pane (Tab).
     FocusNext,
     /// Focus previous pane (Shift+Tab) when not changing mode.
@@ -75,6 +77,8 @@ pub fn map(key: KeyEvent, overlay_open: bool) -> Action {
             KeyCode::Char('j') => Action::OpenJobs,
             KeyCode::Char('c') => Action::OpenContext,
             KeyCode::Char('b') => Action::OpenSessionTree,
+            // Ctrl+M is Enter on most terminals, so the picker also has Alt+M.
+            KeyCode::Char('m') => Action::OpenModelPicker,
             _ => Action::None,
         };
     }

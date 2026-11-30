@@ -17,4 +17,4 @@ pub mod wrap;
 
 pub use app::{App, Focus, Overlay};
 pub use render::render_to_string;
-pub use state::{Mode, DockState};
+pub use state::{Mode, DockState, Pane, RosterEntry};

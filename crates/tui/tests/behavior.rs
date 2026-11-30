@@ -3,7 +3,7 @@
 use kaval_protocol::{Event, JobState, Op, StopReason};
 use kaval_tui::app::{Focus, Overlay};
 use kaval_tui::grid::{self, GridMode, GridPreset};
-use kaval_tui::keymap::{self, Action};
+use kaval_tui::keymap;
 use kaval_tui::layout;
 use kaval_tui::state::{DockState, OpOutcome, TodoState};
 use kaval_tui::App;
@@ -114,14 +114,19 @@ fn handle_op_send_user_message_records_transcript() {
 }
 
 #[test]
-fn tick_advances_spinner_and_job_age() {
+fn frames_animate_but_only_real_seconds_age_jobs() {
     let mut app = App::new();
     app.handle_event(Event::JobUpdated { id: "1".into(), state: JobState::Running });
     let t0 = app.tick;
-    app.tick();
-    app.tick();
-    assert_eq!(app.tick, t0 + 2);
+    for _ in 0..100 {
+        app.tick(); // ~30 Hz animation frames
+    }
+    assert_eq!(app.tick, t0 + 100);
+    assert_eq!(app.jobs[0].age_secs, 0, "animation frames must not advance clocks");
+    app.clock_tick();
+    app.clock_tick();
     assert_eq!(app.jobs[0].age_secs, 2);
+    assert_eq!(app.budget.elapsed_secs, 2);
 }
 
 #[test]
@@ -158,6 +163,7 @@ fn number_key_jumps_to_pane() {
     let mut app = App::new();
     app.panes.push(kaval_tui::state::Pane::new("a"));
     app.panes.push(kaval_tui::state::Pane::new("b"));
+    app.swarm = true; // pane hotkeys only apply in the swarm grid
     app.handle_key(key(KeyCode::Char('2'), KeyModifiers::NONE));
     assert_eq!(app.focus, Focus::Pane(1));
 }
@@ -234,4 +240,454 @@ fn main_bands_sum_to_height() {
 fn todo_render_marks() {
     let t = kaval_tui::state::Todo { text: "x".into(), state: TodoState::Done, note: None };
     assert_eq!(t.render_line(), "[x] x");
+}
+
+#[test]
+fn parallel_tool_calls_pair_by_id_in_any_order() {
+    use kaval_protocol::Event;
+    use kaval_tui::state::TranscriptLine;
+    let mut app = kaval_tui::App::new();
+    app.transcript.clear();
+    for (id, name) in [("a", "read_file"), ("b", "grep"), ("c", "shell")] {
+        app.handle_event(Event::ToolStarted { id: id.into(), name: name.into() });
+    }
+    // finish out of order
+    app.handle_event(Event::ToolFinished { id: "b".into(), output: "B".into() });
+    app.handle_event(Event::ToolFinished { id: "c".into(), output: "C".into() });
+    app.handle_event(Event::ToolFinished { id: "a".into(), output: "A".into() });
+    assert_eq!(app.transcript.len(), 3, "no extra rows");
+    let done: Vec<(String, String)> = app
+        .transcript
+        .iter()
+        .filter_map(|l| match l {
+            TranscriptLine::ToolDone { name, detail } => Some((name.clone(), detail.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        done,
+        vec![
+            ("read_file".into(), "A".into()),
+            ("grep".into(), "B".into()),
+            ("shell".into(), "C".into())
+        ]
+    );
+}
+
+#[test]
+fn stats_event_updates_header_fields() {
+    let mut app = App::new();
+    app.handle_event(Event::Stats {
+        model: "claude-sonnet".into(),
+        ctx_pct: 37,
+        cost_usd: 0.42,
+        tokens: 14_000,
+        running_jobs: 2,
+    });
+    assert_eq!(app.model, "claude-sonnet");
+    assert_eq!(app.ctx_pct, 37);
+    assert!((app.budget.spent - 0.42).abs() < 1e-9);
+    assert_eq!(app.budget.tokens, 14_000);
+}
+
+#[test]
+fn models_event_fills_the_picker_and_marks_stale() {
+    use kaval_protocol::ModelSummary;
+    let mut app = App::new();
+    assert!(app.models.is_empty());
+    app.handle_event(Event::Models {
+        models: vec![ModelSummary {
+            id: "gpt-4o".into(),
+            provider: "openai".into(),
+            context_window: Some(128_000),
+            tools: true,
+            parallel: true,
+            vision: true,
+            reasoning: false,
+            cost: "$$".into(),
+        }],
+        stale: true,
+    });
+    assert_eq!(app.models.len(), 1);
+    assert_eq!(app.models[0].context, "128k");
+    assert!(app.models_stale);
+}
+
+#[test]
+fn token_counts_are_exact_below_a_thousand() {
+    use kaval_tui::state::format_tokens;
+    assert_eq!(format_tokens(0), "0");
+    assert_eq!(format_tokens(999), "999");
+    assert_eq!(format_tokens(1_200), "1.2k");
+    assert_eq!(format_tokens(45_000), "45k");
+    assert_eq!(format_tokens(1_300_000), "1.3M");
+}
+
+#[test]
+fn stats_event_renders_model_and_counters_in_header() {
+    use kaval_tui::render_to_string;
+    let mut app = App::new();
+    app.handle_event(Event::Stats {
+        model: "claude-sonnet".into(),
+        ctx_pct: 37,
+        cost_usd: 0.42,
+        tokens: 14_000,
+        running_jobs: 0,
+    });
+    let out = render_to_string(&app, 120, 40);
+    let header = out.lines().next().unwrap_or("");
+    assert!(header.contains("claude-sonnet"), "header was {header:?}");
+    assert!(header.contains("ctx 37%"), "header was {header:?}");
+    assert!(header.contains("$0.42"), "header was {header:?}");
+    assert!(!header.contains("no model"), "header was {header:?}");
+}
+
+#[test]
+fn completed_job_updated_renders_job_id_no_spinner_nonzero_age() {
+    use kaval_tui::render_to_string;
+    let mut app = App::new();
+    app.dock = kaval_tui::state::DockState::Expanded;
+    // A running job that has aged a little, then completes.
+    app.handle_event(Event::JobUpdated { id: "7".into(), state: JobState::Running });
+    app.clock_tick();
+    app.clock_tick();
+    app.clock_tick();
+    app.handle_event(Event::JobUpdated {
+        id: "7".into(),
+        state: JobState::Completed { exit_code: 0 },
+    });
+    let job = &app.jobs[0];
+    assert_eq!(job.display_id(), "job-7");
+    assert!(!job.is_running());
+    assert!(job.age_secs > 0, "age was {}", job.age_secs);
+
+    let out = render_to_string(&app, 120, 40);
+    assert!(out.contains("job-7"), "output missing job-7:\n{out}");
+    assert!(out.contains("done (0)"), "output missing done state:\n{out}");
+    // No spinner glyph anywhere on the completed job row.
+    let job_row = out
+        .lines()
+        .find(|l| l.contains("job-7"))
+        .expect("job row present");
+    for frame in kaval_tui::theme::SPINNER {
+        assert!(!job_row.contains(frame), "spinner {frame:?} leaked into {job_row:?}");
+    }
+    // Real, non-zero age is shown (not 00:00).
+    assert!(job_row.contains("00:03"), "row missing real age: {job_row:?}");
+}
+
+#[test]
+fn approve_key_sends_approve_true_and_closes_modal() {
+    let mut app = App::new();
+    app.handle_event(Event::ApprovalNeeded {
+        id: "a1".into(),
+        tool: "shell".into(),
+        summary: "rm -rf /".into(),
+    });
+    let outcome = app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    match outcome {
+        OpOutcome::Send(Op::Approve { id, allow }) => {
+            assert_eq!(id, "a1");
+            assert!(allow);
+        }
+        other => panic!("expected Send(Approve allow:true), got {other:?}"),
+    }
+    assert_eq!(app.overlay, Overlay::None);
+    assert!(app.approvals.is_empty());
+}
+
+#[test]
+fn deny_key_sends_approve_false_and_closes_modal() {
+    let mut app = App::new();
+    app.handle_event(Event::ApprovalNeeded {
+        id: "a1".into(),
+        tool: "shell".into(),
+        summary: "rm -rf /".into(),
+    });
+    let outcome = app.handle_key(key(KeyCode::Char('n'), KeyModifiers::NONE));
+    match outcome {
+        OpOutcome::Send(Op::Approve { id, allow }) => {
+            assert_eq!(id, "a1");
+            assert!(!allow);
+        }
+        other => panic!("expected Send(Approve allow:false), got {other:?}"),
+    }
+    assert_eq!(app.overlay, Overlay::None);
+    assert!(app.approvals.is_empty());
+}
+
+#[test]
+fn approve_key_resolves_all_pending_with_send_many() {
+    let mut app = App::new();
+    app.handle_event(Event::ApprovalNeeded { id: "a1".into(), tool: "shell".into(), summary: "one".into() });
+    app.handle_event(Event::ApprovalNeeded { id: "a2".into(), tool: "edit_file".into(), summary: "two".into() });
+    let outcome = app.handle_key(key(KeyCode::Char('y'), KeyModifiers::NONE));
+    match outcome {
+        OpOutcome::SendMany(ops) => {
+            assert_eq!(ops.len(), 2);
+            assert!(ops.iter().all(|op| matches!(op, Op::Approve { allow: true, .. })));
+        }
+        other => panic!("expected SendMany, got {other:?}"),
+    }
+    assert!(app.approvals.is_empty());
+}
+
+#[test]
+fn agent_tagged_text_delta_updates_only_that_pane() {
+    use kaval_tui::state::RosterEntry;
+    let mut app = App::new();
+    app.swarm = true;
+    app.set_swarm_roster(&[
+        RosterEntry::new("lead", "main", 200_000, 8),
+        RosterEntry::new("builder-1", "wt/auth", 180_000, 8),
+        RosterEntry::new("builder-2", "wt/api", 280_000, 8),
+    ]);
+    let before1 = app.panes[1].stream.clone();
+    let before2 = app.panes[2].stream.clone();
+
+    app.handle_event(Event::Agent {
+        agent: "builder-1".into(),
+        event: Box::new(Event::TextDelta { text: "editing auth.rs".into() }),
+    });
+
+    // Only builder-1's pane changed.
+    assert_eq!(app.panes[1].stream.last().map(String::as_str), Some("editing auth.rs"));
+    assert_eq!(app.panes[1].state, kaval_tui::state::AgentState::Running);
+    assert_eq!(app.panes[2].stream, before2, "builder-2 pane must be untouched");
+    assert_eq!(app.panes[0].stream, Vec::<String>::new(), "lead pane must be untouched");
+    assert_ne!(app.panes[1].stream, before1);
+}
+
+#[test]
+fn palette_connect_command_opens_connect_overlay() {
+    let mut app = App::new();
+    app.handle_key(key(KeyCode::Char('k'), KeyModifiers::CONTROL));
+    assert_eq!(app.overlay, Overlay::Palette);
+    for c in "/connect".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(app.overlay, Overlay::Connect);
+    assert!(matches!(
+        app.connect,
+        kaval_tui::state::ConnectState::SelectProvider
+    ));
+}
+
+#[test]
+fn connect_select_provider_enter_enters_key_stage() {
+    let mut app = App::new();
+    app.overlay = Overlay::Connect;
+    app.connect = kaval_tui::state::ConnectState::SelectProvider;
+    app.connect_cursor = 0;
+    // Down moves the cursor to the second catalogue entry (openai).
+    app.handle_key(key(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(app.connect_cursor, 1);
+    app.handle_key(key(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(app.connect_cursor, 0);
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    match &app.connect {
+        kaval_tui::state::ConnectState::EnterKey { provider, key } => {
+            assert_eq!(provider, "groq");
+            assert!(key.is_empty());
+        }
+        other => panic!("expected EnterKey, got {other:?}"),
+    }
+    assert_eq!(app.overlay, Overlay::Connect);
+}
+
+#[test]
+fn connect_enter_key_emits_set_api_key_and_closes() {
+    let mut app = App::new();
+    app.overlay = Overlay::Connect;
+    app.connect = kaval_tui::state::ConnectState::EnterKey {
+        provider: "groq".into(),
+        key: String::new(),
+    };
+    for c in "secret".chars() {
+        app.handle_key(key(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    // Backspace pops the last char.
+    app.handle_key(key(KeyCode::Backspace, KeyModifiers::NONE));
+    app.handle_key(key(KeyCode::Char('t'), KeyModifiers::NONE));
+    let outcome = app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    match outcome {
+        OpOutcome::Send(Op::SetApiKey { provider, api_key }) => {
+            assert_eq!(provider, "groq");
+            assert_eq!(api_key, "secret");
+        }
+        other => panic!("expected SetApiKey, got {other:?}"),
+    }
+    assert_eq!(app.overlay, Overlay::None);
+}
+
+#[test]
+fn providers_event_populates_providers() {
+    let mut app = App::new();
+    app.handle_event(Event::Providers {
+        providers: vec![
+            kaval_protocol::ProviderInfo {
+                id: "groq".into(),
+                label: "Groq".into(),
+                has_key: true,
+            },
+            kaval_protocol::ProviderInfo {
+                id: "openai".into(),
+                label: "OpenAI".into(),
+                has_key: false,
+            },
+        ],
+    });
+    assert_eq!(app.providers.len(), 2);
+    assert!(app.providers[0].has_key);
+    assert_eq!(app.providers[1].id, "openai");
+    assert!(!app.providers[1].has_key);
+}
+
+#[test]
+fn palette_typing_filters_and_enter_runs_command_without_sending_to_model() {
+    use kaval_tui::keymap::Action;
+    let mut app = kaval_tui::App::new();
+    app.handle_action(Action::OpenPalette);
+    for c in "jobs".chars() {
+        app.handle_action(Action::Char(c));
+    }
+    assert_eq!(app.palette_query, "jobs");
+    assert!(app.prompt.is_empty(), "palette text must not leak into the prompt");
+    let out = app.handle_action(Action::Submit);
+    assert!(matches!(out, kaval_tui::state::OpOutcome::None), "no op sent to the engine");
+    assert_eq!(app.overlay, kaval_tui::Overlay::Jobs);
+}
+
+#[test]
+fn palette_unknown_command_closes_and_sends_nothing() {
+    use kaval_tui::keymap::Action;
+    let mut app = kaval_tui::App::new();
+    app.handle_action(Action::OpenPalette);
+    for c in "zzzz".chars() {
+        app.handle_action(Action::Char(c));
+    }
+    let out = app.handle_action(Action::Submit);
+    assert!(matches!(out, kaval_tui::state::OpOutcome::None));
+}
+
+#[test]
+fn plain_letters_typed_in_prompt_are_text_not_hotkeys() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = kaval_tui::App::new();
+    for c in "python box zip [1]".chars() {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    assert_eq!(app.prompt, "python box zip [1]");
+}
+
+#[test]
+fn pane_hotkeys_still_work_in_swarm_with_empty_prompt() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = kaval_tui::App::new();
+    app.swarm = true;
+    app.handle_key(KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE));
+    assert!(app.prompt.is_empty(), "z is a zoom hotkey in swarm with an empty prompt");
+}
+
+#[test]
+fn page_up_scrolls_and_end_follows() {
+    use kaval_tui::keymap::Action;
+    let mut app = kaval_tui::App::new();
+    app.handle_action(Action::ScrollUp);
+    assert_eq!(app.scroll, 5);
+    app.handle_action(Action::ScrollDown);
+    assert_eq!(app.scroll, 0);
+    app.handle_action(Action::ScrollUp);
+    app.handle_action(Action::ScrollEnd);
+    assert_eq!(app.scroll, 0);
+}
+
+#[test]
+fn job_started_shows_the_command_and_running_state() {
+    let mut app = App::new();
+    app.handle_event(Event::JobStarted { id: "job-1".into(), command: "sleep 4; echo BG".into() });
+    assert_eq!(app.jobs.len(), 1);
+    assert_eq!(app.jobs[0].command, "sleep 4; echo BG");
+    assert!(app.jobs[0].is_running());
+    // The later completion updates the same row instead of adding another.
+    app.handle_event(Event::JobUpdated { id: "job-1".into(), state: JobState::Completed { exit_code: 0 } });
+    assert_eq!(app.jobs.len(), 1);
+    assert_eq!(app.jobs[0].command, "sleep 4; echo BG");
+    assert!(!app.jobs[0].is_running());
+}
+
+#[test]
+fn untagged_output_feeds_the_lead_pane() {
+    let mut app = kaval_tui::mock::swarm_app();
+    let before = app.panes.iter().find(|p| p.name == "lead").unwrap().stream.len();
+    app.handle_event(Event::TextDelta { text: "hello from lead".into() });
+    let lead = app.panes.iter().find(|p| p.name == "lead").unwrap();
+    assert_eq!(lead.stream.len(), before + 1);
+}
+
+#[test]
+fn empty_context_title_has_no_negative_zero() {
+    let out = kaval_tui::render_to_string(&{
+        let mut a = App::new();
+        a.overlay = kaval_tui::app::Overlay::Context;
+        a
+    }, 100, 30);
+    assert!(!out.contains("-0k"), "{out}");
+}
+
+#[test]
+fn context_snapshot_fills_the_inspector() {
+    let mut app = App::new();
+    app.handle_event(Event::Context {
+        items: vec![
+            kaval_protocol::ContextItemInfo { label: "system prompt".into(), count: 1, tokens: 800, pinned: true },
+            kaval_protocol::ContextItemInfo { label: "transcript".into(), count: 12, tokens: 2_400, pinned: false },
+        ],
+        total_tokens: 3_200,
+        budget_tokens: 200_000,
+    });
+    assert_eq!(app.context.len(), 2);
+    assert_eq!(app.context[1].label, "transcript");
+    assert_eq!(app.context[1].count, 12);
+    assert_eq!(app.context_tokens(), 3_200);
+    // The screen measures against the engine's real budget, not the default.
+    assert_eq!(app.budget.token_budget, 200_000);
+}
+
+#[test]
+fn session_tree_snapshot_nests_forks_and_marks_the_head() {
+    let mut app = App::new();
+    app.handle_event(Event::SessionTree {
+        branches: vec![
+            kaval_protocol::BranchInfo {
+                id: 1,
+                parent: None,
+                fork_at: None,
+                events: 12,
+                head: false,
+                last_stop: Some(StopReason::EndTurn),
+            },
+            kaval_protocol::BranchInfo {
+                id: 2,
+                parent: Some(1),
+                fork_at: Some(9),
+                events: 4,
+                head: true,
+                last_stop: Some(StopReason::Cancelled),
+            },
+        ],
+    });
+    assert_eq!(app.sessions.len(), 1, "one root: {:?}", app.sessions);
+    let root = &app.sessions[0];
+    assert!(root.label.starts_with("main"), "{:?}", root.label);
+    assert!(root.label.contains("12 events"), "{:?}", root.label);
+    assert_eq!(root.outcome.as_deref(), Some("✓ done"));
+    assert_eq!(root.children.len(), 1);
+    let fork = &root.children[0];
+    assert!(fork.label.contains("branch-2"), "{:?}", fork.label);
+    assert!(fork.label.contains("from event-9"), "{:?}", fork.label);
+    assert!(fork.current, "the head branch is the current one");
+    assert!(!root.current);
+    assert!(fork.outcome.as_deref().unwrap_or("").contains("cancelled"));
 }

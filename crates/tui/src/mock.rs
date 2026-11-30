@@ -17,7 +17,7 @@ pub fn main_app() -> App {
         TranscriptLine::User("run the full test suite".to_string()),
         TranscriptLine::Plan("run tests in background, fix failures, report.".to_string()),
         TranscriptLine::ToolDone { name: "write_todos".to_string(), detail: "3 tasks".to_string() },
-        TranscriptLine::ToolRunning { name: "run_shell_command".to_string(), detail: "cargo test".to_string() },
+        TranscriptLine::ToolRunning { id: "mock".to_string(), name: "run_shell_command".to_string(), detail: "cargo test".to_string() },
         TranscriptLine::Assistant("Tests running in background; I'll continue with the lint config meanwhile.".to_string()),
     ];
     app.todos = vec![
@@ -26,7 +26,7 @@ pub fn main_app() -> App {
         Todo { text: "Report result".to_string(), state: TodoState::Pending, note: None },
     ];
     app.jobs = vec![Job {
-        pid: 3846,
+        id: "job-3846".to_string(),
         command: "cargo test".to_string(),
         state: JobState::Running,
         age_secs: 21,
@@ -63,7 +63,7 @@ pub fn swarm_app() -> App {
         Todo { text: "review".to_string(), state: TodoState::Pending, note: None },
     ];
     app.jobs = vec![Job {
-        pid: 3846,
+        id: "job-3846".to_string(),
         command: "cargo test".to_string(),
         state: JobState::Running,
         age_secs: 12,
@@ -172,11 +172,10 @@ pub fn context_app() -> App {
     app.overlay = crate::Overlay::Context;
     app.budget.token_budget = 128_000;
     app.context = vec![
-        ContextItem { label: "system prompt".to_string(), kb: 3.1, pinned: false },
-        ContextItem { label: "AGENTS.md".to_string(), kb: 0.8, pinned: false },
-        ContextItem { label: "transcript".to_string(), kb: 22.4, pinned: false },
-        ContextItem { label: "read_file Cargo.toml".to_string(), kb: 1.2, pinned: true },
-        ContextItem { label: "tool output cargo".to_string(), kb: 9.9, pinned: false },
+        ContextItem { label: "system prompt".to_string(), count: 1, tokens: 810, pinned: true },
+        ContextItem { label: "transcript".to_string(), count: 24, tokens: 4_200, pinned: false },
+        ContextItem { label: "tool output".to_string(), count: 6, tokens: 9_900, pinned: false },
+        ContextItem { label: "file reads".to_string(), count: 3, tokens: 1_200, pinned: false },
     ];
     app
 }

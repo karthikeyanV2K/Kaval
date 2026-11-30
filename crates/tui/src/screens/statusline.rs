@@ -60,7 +60,7 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
 }
 
 fn normal_line(app: &crate::App, width: u16) -> Line<'static> {
-    let ctx = (app.budget.token_frac() * 100.0).round() as u32;
+    let ctx = crate::screens::ctx_percent(app);
     let elapsed = format!(
         "{:02}:{:02}",
         app.budget.elapsed_secs / 60,
@@ -73,10 +73,10 @@ fn normal_line(app: &crate::App, width: u16) -> Line<'static> {
         ),
         Span::styled("  │  ", theme::fg(theme::border())),
         Span::styled("ctx ", theme::muted()),
-        Span::styled(theme::meter(app.budget.token_frac(), 6), theme::fg(theme::success())),
+        Span::styled(theme::meter(ctx as f64 / 100.0, 6), theme::fg(theme::success())),
         Span::styled(format!(" {ctx}%"), theme::muted()),
         Span::styled("  │  ", theme::fg(theme::border())),
-        Span::styled(format!("{}k tok", app.budget.tokens / 1000), theme::muted()),
+        Span::styled(format!("{} tok", crate::state::format_tokens(app.budget.tokens)), theme::muted()),
         Span::styled("  │  ", theme::fg(theme::border())),
         Span::styled(screens::count(app.panes.len(), "agent"), theme::muted()),
         Span::styled("  │  ", theme::fg(theme::border())),
@@ -102,7 +102,7 @@ fn budget_line(app: &crate::App) -> Line<'static> {
             theme::fg(theme::warning()),
         ),
         Span::styled(
-            theme::meter(app.budget.token_frac(), 8),
+            theme::meter(crate::screens::ctx_percent(app) as f64 / 100.0, 8),
             theme::fg(theme::warning()),
         ),
         Span::styled(

@@ -4,6 +4,7 @@
 //! headings look alike: [`panel`], [`modal`], [`bar_line`] and [`hint_bar`].
 
 pub mod approval;
+pub mod connect;
 pub mod context;
 pub mod diff;
 pub mod jobs;
@@ -89,6 +90,19 @@ pub fn mode_color(mode: Mode) -> theme::Color {
 
 /// The app bar shared by the main and swarm views: brand, mode chip and model
 /// on the left; context meter and spend on the right.
+/// Context-window usage in percent.
+///
+/// The engine's own figure wins; the budget fraction is the fallback before
+/// the first `Stats` event arrives. Header and status line share this so they
+/// can never disagree.
+pub fn ctx_percent(app: &crate::App) -> u32 {
+    if app.ctx_pct > 0 {
+        u32::from(app.ctx_pct)
+    } else {
+        (app.budget.token_frac() * 100.0).round() as u32
+    }
+}
+
 pub fn app_bar(app: &crate::App, width: u16) -> Line<'static> {
     // The live model the host is talking to wins; the cached catalogue is only
     // a fallback for the picker's stale/absent data.
@@ -132,7 +146,8 @@ pub fn app_bar(app: &crate::App, width: u16) -> Line<'static> {
         ));
     }
 
-    let ctx_pct = (app.budget.token_frac() * 100.0).round() as u32;
+    let ctx_pct = ctx_percent(app);
+    let ctx_frac = (ctx_pct as f64 / 100.0).clamp(0.0, 1.0);
     let ctx_color = if ctx_pct >= 90 {
         theme::danger()
     } else if ctx_pct >= 70 {
@@ -142,10 +157,14 @@ pub fn app_bar(app: &crate::App, width: u16) -> Line<'static> {
     };
     let right = vec![
         Span::styled(
-            theme::meter(app.budget.token_frac(), 6),
+            theme::meter(ctx_frac, 6),
             theme::fg(ctx_color),
         ),
         Span::styled(format!(" ctx {}%  ", ctx_pct), theme::muted()),
+        Span::styled(
+            format!("{} tok  ", crate::state::format_tokens(app.budget.tokens)),
+            theme::muted(),
+        ),
         Span::styled(app.budget.money(), theme::fg(theme::text())),
         Span::raw(" "),
     ];
@@ -183,6 +202,20 @@ pub fn modal(
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     inner
+}
+
+/// Like [`modal`], but as tall as `content_rows` needs (plus the border),
+/// capped at 90% of the screen, so a short dialog is not a screen-sized box.
+pub fn modal_fit(
+    frame: &mut Frame,
+    area: Rect,
+    percent_x: u16,
+    content_rows: u16,
+    title: impl Into<String>,
+) -> Rect {
+    let h = area.height.max(1) as u32;
+    let percent_y = (((content_rows as u32 + 2) * 100 + h - 1) / h).clamp(10, 90) as u16;
+    modal(frame, area, percent_x, percent_y, title)
 }
 
 /// Paints the page background across `area`.

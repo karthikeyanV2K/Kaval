@@ -62,8 +62,8 @@ impl DockState {
 /// A background job tracked by the engine.
 #[derive(Debug, Clone)]
 pub struct Job {
-    /// Process id.
-    pub pid: u32,
+    /// Engine-assigned job id (e.g. `job-3` or a bare numeric id).
+    pub id: String,
     /// Command line.
     pub command: String,
     /// Current lifecycle state.
@@ -77,13 +77,33 @@ pub struct Job {
 }
 
 impl Job {
+    /// The job id rendered as `job-N`, regardless of how the engine spelled it.
+    ///
+    /// A bare numeric id (`"3846"`) becomes `job-3846`; an id that already
+    /// carries the `job-` prefix is returned unchanged.
+    pub fn display_id(&self) -> String {
+        if self.id.starts_with("job-") {
+            self.id.clone()
+        } else {
+            format!("job-{}", self.id)
+        }
+    }
+
     /// Returns a short state glyph + word, e.g. `running`.
+    ///
+    /// The spinner glyph is only shown while the job is [`JobState::Running`];
+    /// terminated jobs show a static ✓/✗ so no animation leaks into the row.
     pub fn state_label(&self) -> String {
         match &self.state {
             JobState::Running => "⠹ running".to_string(),
             JobState::Completed { exit_code } => format!("✓ done ({exit_code})"),
             JobState::Failed { exit_code } => format!("✗ failed ({exit_code})"),
         }
+    }
+
+    /// Whether the job is still running (and thus should animate).
+    pub fn is_running(&self) -> bool {
+        matches!(self.state, JobState::Running)
     }
 
     /// Exit code if the job has terminated.
@@ -132,14 +152,16 @@ impl Todo {
     }
 }
 
-/// A context-window item shown in the inspector.
+/// A context-window row shown in the inspector: one kind of item, summed.
 #[derive(Debug, Clone)]
 pub struct ContextItem {
-    /// Item label.
+    /// Row label, e.g. `transcript`.
     pub label: String,
-    /// Size in kilobytes.
-    pub kb: f32,
-    /// Whether the item is pinned.
+    /// How many context items the row aggregates.
+    pub count: u32,
+    /// Token total for those items.
+    pub tokens: u64,
+    /// Whether any of them is pinned.
     pub pinned: bool,
 }
 
@@ -229,6 +251,16 @@ impl Budget {
     }
 }
 
+/// Compact token count: exact below 1000, `1.2k` / `45k` / `1.3M` above.
+pub fn format_tokens(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=9_999 => format!("{:.1}k", n as f64 / 1000.0),
+        10_000..=999_999 => format!("{}k", n / 1000),
+        _ => format!("{:.1}M", n as f64 / 1_000_000.0),
+    }
+}
+
 /// Per-agent lifecycle state used for the header glyph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentState {
@@ -265,6 +297,27 @@ impl AgentState {
             AgentState::Done => "done",
             AgentState::Failed => "failed",
         }
+    }
+}
+
+/// One entry in the swarm roster used to build grid panes from the engine's
+/// live agent list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterEntry {
+    /// Agent display name (matches the engine agent id used to tag events).
+    pub name: String,
+    /// Worktree path label shown in the pane footer.
+    pub worktree: String,
+    /// Token budget for this agent.
+    pub token_budget: u64,
+    /// Maximum iterations before the agent is stopped.
+    pub max_iter: u32,
+}
+
+impl RosterEntry {
+    /// Construct a roster entry.
+    pub fn new(name: impl Into<String>, worktree: impl Into<String>, token_budget: u64, max_iter: u32) -> Self {
+        Self { name: name.into(), worktree: worktree.into(), token_budget, max_iter }
     }
 }
 
@@ -334,7 +387,7 @@ pub enum TranscriptLine {
     /// A tool call line (done).
     ToolDone { name: String, detail: String },
     /// A tool call line (running).
-    ToolRunning { name: String, detail: String },
+    ToolRunning { id: String, name: String, detail: String },
     /// A plain system note.
     Note(String),
 }
@@ -349,6 +402,9 @@ pub enum OpOutcome {
     None,
     /// Forward this op to the engine.
     Send(kaval_protocol::Op),
+    /// Forward several ops to the engine (e.g. one `Approve` per pending
+    /// approval when the user resolves the whole modal at once).
+    SendMany(Vec<kaval_protocol::Op>),
 }
 
 /// Static tool catalogue entry (for palette / spec display).
@@ -356,3 +412,21 @@ pub type Spec = ToolSpec;
 
 /// The reason a turn ended, re-exported for convenience.
 pub type Stop = StopReason;
+
+/// Stage of the provider-connection (API key) flow.
+///
+/// `SelectProvider` shows the catalogue with a cursor; `EnterKey` collects
+/// the secret for the chosen provider. The key is held in memory only and is
+/// forwarded to the engine via [kaval_protocol::Op::SetApiKey] on submit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectState {
+    /// Choosing a provider from the catalogue.
+    SelectProvider,
+    /// Typing an API key for `provider` into `key`.
+    EnterKey {
+        /// Provider id the key belongs to.
+        provider: String,
+        /// Key buffer typed so far.
+        key: String,
+    },
+}

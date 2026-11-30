@@ -54,6 +54,19 @@ impl JobCommand {
         self
     }
 
+    /// Human-readable command line: the shell line itself for `sh -c <line>`,
+    /// otherwise the program and its arguments.
+    pub fn display(&self) -> String {
+        match (self.program.as_str(), self.args.as_slice()) {
+            ("sh", [flag, line]) if flag == "-c" => line.clone(),
+            ("cmd", [flag, line]) if flag == "/C" => line.clone(),
+            _ => std::iter::once(self.program.as_str())
+                .chain(self.args.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" "),
+        }
+    }
+
     /// Build a command that runs `line` through the platform shell.
     pub fn shell(line: impl Into<String>) -> Self {
         let line = line.into();
@@ -94,6 +107,8 @@ pub struct JobInfo {
     pub state: JobState,
     /// Path to the per-job log file.
     pub log_path: PathBuf,
+    /// Command line the job was started with.
+    pub command: String,
 }
 
 /// Sliding-window rate limiter for automatic resumes.
@@ -135,6 +150,7 @@ struct JobShared {
     id: JobId,
     state: Mutex<JobState>,
     log_path: PathBuf,
+    command: String,
     kill_tx: Mutex<Option<mpsc::UnboundedSender<()>>>,
 }
 
@@ -188,6 +204,7 @@ impl JobManager {
             id,
             state: Mutex::new(JobState::Running),
             log_path: log_path.clone(),
+            command: command.display(),
             kill_tx: Mutex::new(Some(kill_tx)),
         });
         self.inner
@@ -356,6 +373,7 @@ impl JobManager {
                 id: s.id,
                 state: s.state.lock().unwrap().clone(),
                 log_path: s.log_path.clone(),
+                command: s.command.clone(),
             })
             .collect();
         v.sort_by_key(|j| j.id);
@@ -469,3 +487,14 @@ mod tests {
 }
 
 
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    #[test]
+    fn shell_commands_display_as_the_line() {
+        assert_eq!(JobCommand::shell("sleep 4; echo hi").display(), "sleep 4; echo hi");
+        assert_eq!(JobCommand::new("cargo", vec!["test".into(), "-q".into()]).display(), "cargo test -q");
+    }
+}

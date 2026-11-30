@@ -71,7 +71,11 @@ pub trait Sandbox: Send + Sync {
     fn wrap(&self, cmd: &mut Command) -> Result<()>;
     /// Guard a filesystem path against the policy.
     fn check(&self, path: &Path) -> Result<()> {
-        check_path(self.mode(), self.workspace(), path)
+        check_path_with(self.mode(), self.workspace(), self.extra_writable(), path)
+    }
+    /// Extra directories (beyond the workspace) that writes may touch.
+    fn extra_writable(&self) -> &[PathBuf] {
+        &[]
     }
 }
 
@@ -82,6 +86,16 @@ pub trait Sandbox: Send + Sync {
 ///   writes).
 /// * [`SandboxMode::WorkspaceWrite`] allows paths lexically inside `workspace`.
 pub fn check_path(mode: SandboxMode, workspace: &Path, path: &Path) -> Result<()> {
+    check_path_with(mode, workspace, &[], path)
+}
+
+/// [`check_path`] with extra writable directories allowed beside the workspace.
+pub fn check_path_with(
+    mode: SandboxMode,
+    workspace: &Path,
+    extra: &[PathBuf],
+    path: &Path,
+) -> Result<()> {
     match mode {
         SandboxMode::FullAccess => Ok(()),
         SandboxMode::ReadOnly => Err(SandboxError::ReadOnlyDenied {
@@ -90,7 +104,7 @@ pub fn check_path(mode: SandboxMode, workspace: &Path, path: &Path) -> Result<()
         SandboxMode::WorkspaceWrite => {
             let ws = normalize(workspace);
             let p = normalize(path);
-            if p.starts_with(&ws) {
+            if p.starts_with(&ws) || extra.iter().any(|e| p.starts_with(normalize(e))) {
                 Ok(())
             } else {
                 Err(SandboxError::OutsideWorkspace {
@@ -124,9 +138,23 @@ fn normalize(path: &Path) -> PathBuf {
 
 /// Construct the platform backend for `mode` rooted at `workspace`.
 pub fn create(mode: SandboxMode, workspace: impl Into<PathBuf>) -> Box<dyn Sandbox> {
+    create_with(mode, workspace, Vec::new())
+}
+
+/// Like [`create`], also allowing writes under `extra` (e.g. `/tmp`).
+///
+/// Enforced by the Linux (Landlock) backend and the path guard. The macOS,
+/// Windows and no-op backends do not apply `extra` yet.
+pub fn create_with(
+    mode: SandboxMode,
+    workspace: impl Into<PathBuf>,
+    extra: Vec<PathBuf>,
+) -> Box<dyn Sandbox> {
     let ws = workspace.into();
     #[cfg(target_os = "linux")]
-    return Box::new(LinuxSandbox::new(mode, ws));
+    return Box::new(LinuxSandbox::new(mode, ws).with_extra_writable(extra));
+    #[cfg(not(target_os = "linux"))]
+    let _ = &extra;
     #[cfg(target_os = "macos")]
     return Box::new(MacosSandbox::new(mode, ws));
     #[cfg(target_os = "windows")]
@@ -144,16 +172,26 @@ mod imp {
     pub struct LinuxSandbox {
         mode: SandboxMode,
         workspace: PathBuf,
+        extra: Vec<PathBuf>,
     }
 
     impl LinuxSandbox {
         /// Build a Linux sandbox.
         pub fn new(mode: SandboxMode, workspace: PathBuf) -> Self {
-            Self { mode, workspace }
+            Self { mode, workspace, extra: Vec::new() }
+        }
+
+        /// Also allow writes under these directories.
+        pub fn with_extra_writable(mut self, extra: Vec<PathBuf>) -> Self {
+            self.extra = extra;
+            self
         }
     }
 
     impl Sandbox for LinuxSandbox {
+        fn extra_writable(&self) -> &[PathBuf] {
+            &self.extra
+        }
         fn mode(&self) -> SandboxMode {
             self.mode
         }
@@ -164,10 +202,11 @@ mod imp {
             use std::os::unix::process::CommandExt;
             let mode = self.mode;
             let ws = self.workspace.clone();
+            let extra = self.extra.clone();
             // SAFETY: the closure only performs async-signal-safe syscalls.
             unsafe {
                 cmd.pre_exec(move || {
-                    apply_landlock(mode, &ws)
+                    apply_landlock(mode, &ws, &extra)
                         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
                     Ok(())
                 });
@@ -211,18 +250,53 @@ mod imp {
         parent_fd: i32,
     }
 
-    fn apply_landlock(mode: SandboxMode, workspace: &Path) -> std::result::Result<(), String> {
+    const PR_SET_NO_NEW_PRIVS: i64 = 38;
+
+    /// Add a `path_beneath` rule. `access` must only contain flags valid for the
+    /// path type (file-only flags for non-directories).
+    fn allow_path(ruleset_fd: i64, path: &Path, access: u64) -> std::result::Result<(), String> {
+        use std::os::unix::io::AsRawFd;
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(_) => return Ok(()), // path absent on this system: nothing to allow
+        };
+        let rule = PathBeneathAttr {
+            allowed_access: access,
+            parent_fd: file.as_raw_fd(),
+        };
+        let r = unsafe {
+            syscall(
+                SYS_LANDLOCK_ADD_RULE,
+                ruleset_fd,
+                LANDLOCK_RULE_PATH_BENEATH,
+                &rule as *const PathBeneathAttr,
+                0u32,
+            )
+        };
+        if r < 0 {
+            return Err(format!("landlock add_rule {}: {}", path.display(), std::io::Error::last_os_error()));
+        }
+        Ok(())
+    }
+
+    /// Confine writes. Fails closed: if Landlock is available (ABI >= 1) but
+    /// cannot be applied, the command is NOT run unconfined. Only a kernel
+    /// without Landlock falls back to the portable path guard.
+    fn apply_landlock(
+        mode: SandboxMode,
+        workspace: &Path,
+        extra: &[PathBuf],
+    ) -> std::result::Result<(), String> {
         if mode == SandboxMode::FullAccess {
             return Ok(());
         }
-        // Probe ABI; if Landlock is unavailable, fail open (best effort).
-        let abi = unsafe { syscall(SYS_LANDLOCK_CREATE_RULESET, 0 as *const u8, 0 as usize, 1u32) };
-        if abi < 1 {
-            return Ok(());
-        }
-        let attr = RulesetAttr {
-            handled_access_fs: WRITE_ACCESS,
+        let abi = unsafe {
+            syscall(SYS_LANDLOCK_CREATE_RULESET, 0 as *const u8, 0 as usize, 1u32)
         };
+        if abi < 1 {
+            return Ok(()); // unsupported kernel: portable guard only
+        }
+        let attr = RulesetAttr { handled_access_fs: WRITE_ACCESS };
         let fd = unsafe {
             syscall(
                 SYS_LANDLOCK_CREATE_RULESET,
@@ -232,31 +306,43 @@ mod imp {
             )
         };
         if fd < 0 {
-            return Ok(());
+            return Err(format!("landlock create_ruleset: {}", std::io::Error::last_os_error()));
         }
         if mode == SandboxMode::WorkspaceWrite {
-            let file = std::fs::File::open(workspace)
-                .map_err(|e| format!("open workspace for landlock: {e}"))?;
-            use std::os::unix::io::AsRawFd;
-            let rule = PathBeneathAttr {
-                allowed_access: WRITE_ACCESS,
-                parent_fd: file.as_raw_fd(),
-            };
-            let r = unsafe {
-                syscall(
-                    SYS_LANDLOCK_ADD_RULE,
-                    fd as i64,
-                    LANDLOCK_RULE_PATH_BENEATH,
-                    &rule as *const PathBeneathAttr,
-                    0u32,
-                )
-            };
-            if r < 0 {
-                return Ok(());
+            allow_path(fd, workspace, WRITE_ACCESS)?;
+            for dir in extra {
+                allow_path(fd, dir, WRITE_ACCESS)?;
             }
         }
-        let _ = unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, fd, 0u32) };
+        // Harmless device sinks every shell needs (`> /dev/null`, entropy).
+        for dev in ["/dev/null", "/dev/zero", "/dev/tty", "/dev/urandom", "/dev/random"] {
+            allow_path(fd, Path::new(dev), ACCESS_WRITE_FILE)?;
+        }
+        // Required for an unprivileged process to restrict itself.
+        if unsafe { syscall(157 /* prctl */, PR_SET_NO_NEW_PRIVS, 1i64, 0i64, 0i64, 0i64) } < 0 {
+            return Err(format!("prctl(NO_NEW_PRIVS): {}", std::io::Error::last_os_error()));
+        }
+        if unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, fd, 0u32) } < 0 {
+            return Err(format!("landlock restrict_self: {}", std::io::Error::last_os_error()));
+        }
         Ok(())
+    }
+
+    /// Probe the Landlock ABI version supported by the running kernel, or `0`
+    /// when Landlock is unavailable. Test-only: it lets the enforcement test
+    /// decide whether the real syscall path can be exercised or whether it must
+    /// fall back to the portable path guard.
+    #[cfg(test)]
+    pub(crate) fn landlock_abi() -> i64 {
+        // LANDLOCK_CREATE_RULESET_VERSION
+        unsafe {
+            syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                0 as *const u8,
+                0 as usize,
+                1u32,
+            )
+        }
     }
 }
 
@@ -335,10 +421,7 @@ mod imp {
                     }
                     let mut argv: Vec<*const i8> = av.iter().map(|c| c.as_ptr()).collect();
                     argv.push(std::ptr::null());
-                    execvp(
-                        b"sandbox-exec\0".as_ptr() as *const i8,
-                        argv.as_ptr(),
-                    );
+                    execvp(b"sandbox-exec\0".as_ptr() as *const i8, argv.as_ptr());
                     Err(std::io::Error::last_os_error())
                 });
             }
@@ -425,59 +508,286 @@ mod imp {
 pub use imp::NoopSandbox;
 
 #[cfg(test)]
+mod test_support {
+    use std::path::{Path, PathBuf};
+
+    /// A per-run mock HOME + workspace rooted in a unique temp directory.
+    ///
+    /// Build one with [`SandboxEnv::create`] at the start of a test or task.
+    /// Its [`Drop`] implementation removes the temp root when the value goes
+    /// out of scope, so nothing is left on disk afterwards — even on panic.
+    pub struct SandboxEnv {
+        root: PathBuf,
+        home: PathBuf,
+        workspace: PathBuf,
+    }
+
+    impl SandboxEnv {
+        /// Build a fresh environment under a unique temp root.
+        ///
+        /// The root holds a mock HOME and a workspace, each with a
+        /// `.gemini/settings.json` canary: the HOME canary sits *outside* the
+        /// workspace while the workspace canary sits *inside* it.
+        pub fn create() -> std::io::Result<Self> {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let root = std::env::temp_dir().join(format!(
+                "kaval-sandbox-{}-{}",
+                std::process::id(),
+                nanos
+            ));
+            let home = root.join("home");
+            let workspace = root.join("workspace");
+            let home_gemini = home.join(".gemini");
+            let workspace_gemini = workspace.join(".gemini");
+            std::fs::create_dir_all(&home_gemini)?;
+            std::fs::create_dir_all(&workspace_gemini)?;
+            std::fs::write(home_gemini.join("settings.json"), b"{}\n")?;
+            std::fs::write(workspace_gemini.join("settings.json"), b"{}\n")?;
+            Ok(Self {
+                root,
+                home,
+                workspace,
+            })
+        }
+
+        /// The mock HOME root, which lies outside the workspace.
+        pub fn home(&self) -> &Path {
+            &self.home
+        }
+
+        /// The workspace root that writes are confined to.
+        pub fn workspace(&self) -> &Path {
+            &self.workspace
+        }
+
+        /// The canary settings file under the mock HOME (outside the workspace).
+        pub fn outside_file(&self) -> PathBuf {
+            self.home.join(".gemini").join("settings.json")
+        }
+
+        /// The canary settings file inside the workspace.
+        pub fn inside_file(&self) -> PathBuf {
+            self.workspace.join(".gemini").join("settings.json")
+        }
+
+        /// The unique temp root backing this environment.
+        pub fn root(&self) -> &Path {
+            &self.root
+        }
+    }
+
+    impl Drop for SandboxEnv {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_support::SandboxEnv;
     use super::*;
 
-    fn temp_dir(tag: &str) -> PathBuf {
-        let mut p = std::env::temp_dir();
-        let n = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        p.push(format!("kaval-sandbox-{tag}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        p
+    #[test]
+    fn workspace_write_allows_inside_canary() {
+        let env = SandboxEnv::create().expect("create sandbox env");
+        let sb = create(SandboxMode::WorkspaceWrite, env.workspace().to_path_buf());
+
+        // A write to the inside canary is permitted and lands on disk.
+        assert!(sb.check(&env.inside_file()).is_ok());
+        std::fs::write(env.inside_file(), b"inside").expect("write inside canary");
+        assert_eq!(std::fs::read(env.inside_file()).unwrap(), b"inside");
     }
 
     #[test]
-    fn workspace_write_allows_inside() {
-        let ws = temp_dir("inside");
-        let inside = ws.join("src").join("main.rs");
-        assert!(check_path(SandboxMode::WorkspaceWrite, &ws, &inside).is_ok());
-    }
+    fn workspace_write_denies_outside_canary() {
+        let env = SandboxEnv::create().expect("create sandbox env");
+        let sb = create(SandboxMode::WorkspaceWrite, env.workspace().to_path_buf());
 
-    #[test]
-    fn workspace_write_denies_outside() {
-        let ws = temp_dir("outside-ws");
-        let other = temp_dir("outside-other");
-        let outside = other.join("secret.txt");
-        let err = check_path(SandboxMode::WorkspaceWrite, &ws, &outside).unwrap_err();
+        let err = sb.check(&env.outside_file()).unwrap_err();
         assert!(matches!(err, SandboxError::OutsideWorkspace { .. }));
     }
 
     #[test]
-    fn read_only_denies_write() {
-        let ws = temp_dir("readonly");
-        let inside = ws.join("file.txt");
-        let err = check_path(SandboxMode::ReadOnly, &ws, &inside).unwrap_err();
+    fn read_only_denies_writes() {
+        let env = SandboxEnv::create().expect("create sandbox env");
+        let sb = create(SandboxMode::ReadOnly, env.workspace().to_path_buf());
+
+        let err = sb.check(&env.inside_file()).unwrap_err();
         assert!(matches!(err, SandboxError::ReadOnlyDenied { .. }));
     }
 
     #[test]
     fn full_access_allows_everything() {
-        let ws = temp_dir("full");
-        let anywhere = Path::new("/definitely/not/in/workspace");
-        assert!(check_path(SandboxMode::FullAccess, &ws, anywhere).is_ok());
+        let env = SandboxEnv::create().expect("create sandbox env");
+        let sb = create(SandboxMode::FullAccess, env.workspace().to_path_buf());
+
+        assert!(sb.check(&env.inside_file()).is_ok());
+        assert!(sb.check(&env.outside_file()).is_ok());
     }
 
     #[test]
     fn sandbox_wrap_and_check_are_consistent() {
-        let ws = temp_dir("trait");
-        let sb = create(SandboxMode::WorkspaceWrite, ws.clone());
-        assert!(sb.check(&ws.join("a.txt")).is_ok());
-        assert!(sb.check(&std::env::temp_dir().join("elsewhere")).is_err());
+        let env = SandboxEnv::create().expect("create sandbox env");
+        let sb = create(SandboxMode::WorkspaceWrite, env.workspace().to_path_buf());
+
+        assert!(sb.check(&env.workspace().join("a.txt")).is_ok());
+        assert!(sb.check(&env.outside_file()).is_err());
         let mut cmd = Command::new(if cfg!(windows) { "cmd" } else { "true" });
         assert!(sb.wrap(&mut cmd).is_ok());
+    }
+
+    #[test]
+    fn workspace_write_guard_denies_outside_allows_inside() {
+        let env = SandboxEnv::create().expect("create sandbox env");
+        let inside = env.inside_file();
+        let outside = env.outside_file();
+
+        // Exercise the same trait object a real caller holds.
+        let sb = create(SandboxMode::WorkspaceWrite, env.workspace().to_path_buf());
+
+        assert!(
+            sb.check(&inside).is_ok(),
+            "a write inside the workspace must be allowed"
+        );
+
+        match sb.check(&outside) {
+            Err(SandboxError::OutsideWorkspace { path, workspace }) => {
+                assert_eq!(path, outside, "error must name the offending path");
+                assert_eq!(
+                    workspace,
+                    env.workspace(),
+                    "error must name the workspace root"
+                );
+            }
+            other => panic!("expected OutsideWorkspace, got {other:?}"),
+        }
+
+        // The portable guard is the source of truth and must agree.
+        assert!(check_path(SandboxMode::WorkspaceWrite, env.workspace(), &inside).is_ok());
+        assert!(matches!(
+            check_path(SandboxMode::WorkspaceWrite, env.workspace(), &outside),
+            Err(SandboxError::OutsideWorkspace { .. })
+        ));
+    }
+
+    #[test]
+    fn sandbox_env_cleans_up_on_drop() {
+        let root = {
+            let env = SandboxEnv::create().expect("create sandbox env");
+            let root = env.root().to_path_buf();
+            assert!(root.exists(), "temp root must exist while the env is alive");
+            assert!(env.home().is_dir(), "mock home must exist");
+            assert!(env.workspace().is_dir(), "workspace must exist");
+            assert!(
+                env.home().starts_with(&root),
+                "the mock home must live under the temp root"
+            );
+            assert!(env.inside_file().exists(), "inside canary must exist");
+            assert!(env.outside_file().exists(), "outside canary must exist");
+            root
+            // `env` is dropped here, removing the temp root.
+        };
+        assert!(
+            !root.exists(),
+            "temp root must be removed after the env is dropped"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_write_landlock_blocks_outside_allows_inside() {
+        let env = SandboxEnv::create().expect("create sandbox env");
+        let inside = env.inside_file();
+        let outside = env.outside_file();
+
+        let sb = LinuxSandbox::new(SandboxMode::WorkspaceWrite, env.workspace().to_path_buf());
+
+        // Run `printf hi > <path>` in a child confined by the sandbox.
+        fn try_write(sb: &LinuxSandbox, path: &Path) {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c")
+                .arg(format!("printf hi > \"{}\"", path.display()));
+            sb.wrap(&mut cmd).expect("wrap must succeed");
+            let _ = cmd.status();
+        }
+
+        if super::imp::landlock_abi() >= 1 {
+            // Real Landlock enforcement: the inside write lands on disk and the
+            // outside write is blocked by the kernel.
+            // The env pre-creates both canaries with "{}\n", so check contents,
+            // not existence.
+            try_write(&sb, &inside);
+            assert_eq!(
+                std::fs::read_to_string(&inside).unwrap(),
+                "hi",
+                "a write inside the workspace must succeed under Landlock"
+            );
+
+            try_write(&sb, &outside);
+            assert_eq!(
+                std::fs::read_to_string(&outside).unwrap(),
+                "{}\n",
+                "a write outside the workspace must be blocked by Landlock"
+            );
+        } else {
+            // Landlock unavailable here (older kernel / CI): the portable guard
+            // must still deny the outside path and allow the inside one.
+            assert!(
+                check_path(SandboxMode::WorkspaceWrite, env.workspace(), &inside).is_ok(),
+                "inside path must be allowed by the portable guard"
+            );
+            assert!(
+                matches!(
+                    check_path(SandboxMode::WorkspaceWrite, env.workspace(), &outside),
+                    Err(SandboxError::OutsideWorkspace { .. })
+                ),
+                "outside path must be denied by the portable guard"
+            );
+        }
+
+        // Whatever the backend, `check` agrees with the policy.
+        assert!(sb.check(&inside).is_ok());
+        assert!(matches!(
+            sb.check(&outside),
+            Err(SandboxError::OutsideWorkspace { .. })
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn extra_writable_path_is_granted_and_nothing_else_opens() {
+        let env = SandboxEnv::create().expect("create sandbox env");
+        let base = std::env::temp_dir().join(format!("kaval-extra-{}", std::process::id()));
+        let granted = base.join("granted");
+        let other = base.join("other");
+        std::fs::create_dir_all(&granted).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let sb = LinuxSandbox::new(SandboxMode::WorkspaceWrite, env.workspace().to_path_buf())
+            .with_extra_writable(vec![granted.clone()]);
+
+        // Portable guard: granted dir allowed, sibling denied.
+        assert!(sb.check(&granted.join("f")).is_ok());
+        assert!(matches!(
+            sb.check(&other.join("f")),
+            Err(SandboxError::OutsideWorkspace { .. })
+        ));
+
+        if super::imp::landlock_abi() >= 1 {
+            for (dir, expect) in [(&granted, "hi"), (&other, "")] {
+                let target = dir.join("f");
+                let mut cmd = Command::new("sh");
+                cmd.arg("-c").arg(format!("printf hi > \"{}\"", target.display()));
+                sb.wrap(&mut cmd).expect("wrap must succeed");
+                let _ = cmd.status();
+                let got = std::fs::read_to_string(&target).unwrap_or_default();
+                assert_eq!(got, expect, "write to {} under Landlock", dir.display());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

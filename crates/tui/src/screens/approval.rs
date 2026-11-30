@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::screens::{hint_bar, modal};
+use crate::screens::{hint_bar, modal_fit};
 use crate::theme;
 use crate::wrap;
 
@@ -13,7 +13,9 @@ use crate::wrap;
 pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
     let count = app.approvals.len();
     let title = format!("Approve {count} actions");
-    let inner = modal(frame, area, 84, 54, title);
+    // blurb + gap + one row per action + gap + hint bar
+    let rows = app.approvals.len().min(20) as u16 + 4;
+    let inner = modal_fit(frame, area, 84, rows, title);
     if inner.height == 0 {
         return;
     }

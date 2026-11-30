@@ -98,11 +98,28 @@ pub(crate) fn sse_events<F>(
 where
     F: Fn(&serde_json::Value) -> Option<crate::types::StreamEvent> + Send + 'static,
 {
+    sse_events_multi(response, move |v| extract(v).into_iter().collect())
+}
+
+/// Like [`sse_events`] but one payload may yield several events (for example
+/// parallel tool calls in one chunk) and the extractor may keep state across
+/// chunks (for example the index -> id map of streamed tool calls).
+pub(crate) fn sse_events_multi<F>(
+    response: reqwest::Response,
+    extract: F,
+) -> crate::provider::EventStream
+where
+    F: FnMut(&serde_json::Value) -> Vec<crate::types::StreamEvent> + Send + 'static,
+{
     let lines = LineBuffer::new(response);
+    let pending: std::collections::VecDeque<crate::types::StreamEvent> = Default::default();
     let stream = futures::stream::unfold(
-        (lines, extract),
-        |(mut lines, extract)| async move {
+        (lines, extract, pending),
+        |(mut lines, mut extract, mut pending)| async move {
             loop {
+                if let Some(event) = pending.pop_front() {
+                    return Some((Ok(event), (lines, extract, pending)));
+                }
                 match lines.next_line().await {
                     Some(Ok(line)) => {
                         let trimmed = line.trim();
@@ -120,12 +137,10 @@ where
                             continue;
                         }
                         if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) {
-                            if let Some(event) = extract(&value) {
-                                return Some((Ok(event), (lines, extract)));
-                            }
+                            pending.extend(extract(&value));
                         }
                     }
-                    Some(Err(err)) => return Some((Err(err), (lines, extract))),
+                    Some(Err(err)) => return Some((Err(err), (lines, extract, pending))),
                     None => return None,
                 }
             }

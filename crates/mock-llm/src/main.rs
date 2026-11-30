@@ -36,7 +36,7 @@ fn main() {
     }
 }
 
-fn route(request_line: &str, _req: &str) -> (&'static str, String) {
+fn route(request_line: &str, req: &str) -> (&'static str, String) {
     if request_line.contains("/v1/models") {
         return (
             "200 OK",
@@ -44,10 +44,52 @@ fn route(request_line: &str, _req: &str) -> (&'static str, String) {
         );
     }
     if request_line.contains("/v1/chat/completions") {
+        if tool_message_missing_id(req) {
+            return (
+                "400 Bad Request",
+                r#"{"error":{"message":"tool message missing tool_call_id","type":"invalid_request_error"}}"#.into(),
+            );
+        }
         return (
             "200 OK",
             r#"{"id":"cmpl-mock","object":"chat.completion","model":"mock-model","choices":[{"index":0,"message":{"role":"assistant","content":"hello from mock"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":4,"total_tokens":5}}"#.into(),
         );
     }
     ("404 Not Found", r#"{"error":"not found"}"#.into())
+}
+
+/// Return true when the request body carries a `tool` role message that has no
+/// `tool_call_id`. The mock uses a lightweight textual check rather than a full
+/// JSON parse so it stays dependency-free.
+fn tool_message_missing_id(body: &str) -> bool {
+    let tool_roles = body.matches(r#""role":"tool""#).count()
+        + body.matches(r#""role": "tool""#).count();
+    let ids = body.matches("tool_call_id").count();
+    tool_roles > ids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_tool_message_without_tool_call_id() {
+        let body = r#"{"messages":[{"role":"tool","content":"x"}]}"#;
+        let (status, _) = route("POST /v1/chat/completions HTTP/1.1", body);
+        assert_eq!(status, "400 Bad Request");
+    }
+
+    #[test]
+    fn accepts_tool_message_with_tool_call_id() {
+        let body = r#"{"messages":[{"role":"tool","content":"x","tool_call_id":"call_1"}]}"#;
+        let (status, _) = route("POST /v1/chat/completions HTTP/1.1", body);
+        assert_eq!(status, "200 OK");
+    }
+
+    #[test]
+    fn accepts_request_without_tool_messages() {
+        let body = r#"{"messages":[{"role":"user","content":"hi"}]}"#;
+        let (status, _) = route("POST /v1/chat/completions HTTP/1.1", body);
+        assert_eq!(status, "200 OK");
+    }
 }

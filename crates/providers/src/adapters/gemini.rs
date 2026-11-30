@@ -279,6 +279,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tool_message_serializes_function_response_id() {
+        let message = Message::tool("call_42", "result text");
+        let value = wire_message(&message, &[("call_42", "read_file")]);
+        assert_eq!(value["role"], "user");
+        assert_eq!(value["parts"][0]["functionResponse"]["name"], "read_file");
+        assert_eq!(value["parts"][0]["functionResponse"]["response"]["result"], "result text");
+    }
+
+    #[test]
     fn parses_function_call_part() {
         let value = json!({
             "candidates": [{

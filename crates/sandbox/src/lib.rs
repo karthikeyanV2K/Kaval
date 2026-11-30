@@ -201,8 +201,7 @@ mod imp {
             // SAFETY: the closure only performs async-signal-safe syscalls.
             unsafe {
                 cmd.pre_exec(move || {
-                    apply_landlock(mode, &ws, &extra)
-                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+                    apply_landlock(mode, &ws, &extra).map_err(std::io::Error::other)?;
                     Ok(())
                 });
             }
@@ -286,7 +285,12 @@ mod imp {
             return Ok(());
         }
         let abi = unsafe {
-            syscall(SYS_LANDLOCK_CREATE_RULESET, 0 as *const u8, 0 as usize, 1u32)
+            syscall(
+                SYS_LANDLOCK_CREATE_RULESET,
+                std::ptr::null::<u8>(),
+                0_usize,
+                1u32,
+            )
         };
         if abi < 1 {
             return Ok(()); // unsupported kernel: portable guard only
@@ -333,8 +337,8 @@ mod imp {
         unsafe {
             syscall(
                 SYS_LANDLOCK_CREATE_RULESET,
-                0 as *const u8,
-                0 as usize,
+                std::ptr::null::<u8>(),
+                0_usize,
                 1u32,
             )
         }

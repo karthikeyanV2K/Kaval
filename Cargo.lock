@@ -1116,7 +1116,6 @@ dependencies = [
  "argon2",
  "keyring",
  "rand 0.8.8",
- "serde",
  "serde_json",
  "thiserror 1.0.69",
 ]

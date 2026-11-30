@@ -1,38 +1,77 @@
-//! Approval modal (README section 4).
+//! Approval modal: one row per pending action, with risk and diff size.
 
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::layout;
+use crate::screens::{hint_bar, modal};
 use crate::theme;
+use crate::wrap;
 
 /// Renders the approval modal centered over a dimmed backdrop.
 pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
-    let popup = layout::centered(area, 80, 50);
     let count = app.approvals.len();
-    let title = format!(" Approve {count} actions ");
-    let block = crate::screens::titled_block(&title);
-    let inner = block.inner(popup);
-    frame.render_widget(block, popup);
-
-    let mut lines: Vec<Line> = Vec::new();
-    for a in &app.approvals {
-        let diff = a.diff.map(|(x, y)| format!("+{x} - {y}")).unwrap_or_default();
-        lines.push(Line::from(vec![
-            Span::styled("[v] ", theme::fg(theme::success())),
-            Span::styled(format!("{:<12}", a.tool), theme::fg(theme::accent())),
-            Span::raw(format!(" {:<32}", a.summary)),
-            Span::styled(diff, theme::fg(theme::dim())),
-            Span::styled(format!("  {}", a.risk), theme::fg(theme::warning())),
-        ]));
+    let title = format!("Approve {count} actions");
+    let inner = modal(frame, area, 84, 54, title);
+    if inner.height == 0 {
+        return;
     }
-    lines.push(Line::from(""));
+    let width = inner.width as usize;
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
     lines.push(Line::from(Span::styled(
-        "y approve selected   a always for this subcommand   n deny   d view diff",
-        theme::fg(theme::dim()),
+        "review each action before it touches your files",
+        theme::muted(),
     )));
-    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
-    frame.render_widget(p, inner);
+    lines.push(Line::from(""));
+
+    for (i, action) in app.approvals.iter().enumerate() {
+        let risk_color = if action.risk.contains('!') {
+            theme::danger()
+        } else if action.risk.contains("network") {
+            theme::warning()
+        } else {
+            theme::dim()
+        };
+        let mut spans = vec![
+            Span::styled(
+                if i == 0 { " ☑ " } else { " ☐ " },
+                theme::fg(if i == 0 {
+                    theme::success()
+                } else {
+                    theme::dim()
+                }),
+            ),
+            Span::styled(
+                wrap::pad(&action.tool, 12),
+                theme::bold_fg(theme::text()),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                wrap::truncate(&action.summary, width.saturating_sub(34)),
+                theme::body(),
+            ),
+        ];
+        if let Some((added, removed)) = action.diff {
+            spans.push(Span::styled(
+                format!("  +{added} -{removed}"),
+                theme::muted(),
+            ));
+        }
+        spans.push(Span::styled(
+            format!("  {} ", action.risk),
+            theme::soft_chip(risk_color),
+        ));
+        lines.push(Line::from(spans));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(hint_bar(&[
+        ("y", "approve"),
+        ("a", "always"),
+        ("n", "deny"),
+        ("d", "diff"),
+    ]));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }

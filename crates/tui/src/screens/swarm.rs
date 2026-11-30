@@ -1,20 +1,36 @@
-//! Swarm split view with multi-agent grid (README section 3, 14).
+//! Swarm split view: a grid of agent panes with shared input and statusline.
 
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Paragraph};
 use ratatui::Frame;
 
 use crate::grid::GridMode;
 use crate::layout;
+use crate::screens::{self, canvas, fill, hint_bar, main::render_prompt};
 use crate::state::{AgentState, Pane};
-use crate::theme::{self, glyph};
+use crate::theme;
+use crate::wrap;
+use crate::App;
 
 /// Renders the swarm view: grid of agent panes + shared prompt + status footer.
-pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
+pub fn render(app: &App, frame: &mut Frame, area: Rect) {
     let bands = layout::main_bands(area, app.dock);
+    canvas(frame, area);
+    fill(frame, bands.header, theme::bar());
+    frame.render_widget(
+        Paragraph::new(screens::app_bar(app, bands.header.width)).style(theme::bar()),
+        bands.header,
+    );
+
     let panes = app.visible_panes();
-    let grid = crate::grid::compute(bands.transcript, panes.len(), app.preset, area.width, area.height);
+    let grid = crate::grid::compute(
+        bands.transcript,
+        panes.len(),
+        app.preset,
+        area.width,
+        area.height,
+    );
 
     match grid.mode {
         GridMode::Tabs => render_tabs(app, frame, bands.transcript, &panes),
@@ -28,58 +44,92 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
         }
     }
 
-    render_shared_prompt(app, frame, bands.prompt);
+    render_prompt(app, frame, bands.prompt);
     render_grid_footer(app, frame, bands.footer);
 }
 
-fn render_pane(app: &crate::App, frame: &mut Frame, area: Rect, pane: &Pane, focused: bool) {
-    if area.width == 0 || area.height == 0 {
+fn render_pane(app: &App, frame: &mut Frame, area: Rect, pane: &Pane, focused: bool) {
+    if area.width < 4 || area.height < 3 {
         return;
     }
-    let border_style = if focused {
-        theme::fg(theme::accent())
-    } else {
-        theme::fg(theme::dim())
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(Span::styled(pane_header(app, pane), theme::bold_fg(state_color(pane.state))));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    if inner.height == 0 {
-        return;
-    }
-    let mut lines: Vec<Line> = Vec::new();
-    for s in pane.stream.iter().rev().take(inner.height as usize).rev() {
-        lines.push(Line::from(Span::styled(s.clone(), theme::fg(theme::dim()))));
-    }
-    let body_h = inner.height.saturating_sub(1);
-    let body = Paragraph::new(lines).block(Block::default());
-    let body_area = Rect { height: body_h, ..inner };
-    frame.render_widget(body, body_area);
-
-    let footer = Line::from(vec![
-        Span::styled(format!("tok {}", pane.token_label()), theme::fg(theme::dim())),
-        Span::raw("   "),
-        Span::styled(format!("iter {}/{}", pane.iter, pane.max_iter), theme::fg(theme::dim())),
-        Span::raw("   "),
-        Span::styled(format!("${:.2}", pane.cost), theme::fg(theme::dim())),
-        Span::raw("   "),
-        Span::styled(pane.worktree.clone(), theme::fg(theme::dim())),
-    ]);
-    let footer_area = Rect { y: inner.y + body_h, height: 1, ..inner };
-    frame.render_widget(Paragraph::new(footer), footer_area);
-}
-
-fn pane_header(app: &crate::App, pane: &Pane) -> String {
-    let spin = if pane.state == AgentState::Running && !pane.paused {
+    let color = state_color(pane.state);
+    let spinner = if pane.state == AgentState::Running && !pane.paused {
         theme::spinner(app.tick.wrapping_add(pane.spin_offset))
     } else {
         pane.state.glyph()
     };
-    format!("{} {} - {} {}% ", spin, pane.name, pane.state.label(), pane.progress)
+    let block = Block::default()
+        .borders(ratatui::widgets::Borders::ALL)
+        .border_type(theme::border_type())
+        .border_style(theme::panel_border(focused))
+        .title(Line::from(vec![
+            Span::styled(format!(" {spinner} "), theme::fg(color)),
+            Span::styled(
+                pane.name.clone(),
+                theme::bold_fg(if focused { theme::accent() } else { theme::text() }),
+            ),
+            Span::styled(format!("  {} ", pane.state.label()), theme::muted()),
+        ]));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    // Reserve the bottom two rows for the progress meter and metrics.
+    let reserved = if inner.height >= 5 { 2 } else { 0 };
+    let stream_h = inner.height.saturating_sub(reserved) as usize;
+    let width = inner.width as usize;
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for line in pane.stream.iter().rev().take(stream_h).rev() {
+        lines.push(Line::from(Span::styled(
+            wrap::truncate(line, width),
+            theme::muted(),
+        )));
+    }
+    let stream_area = Rect {
+        height: stream_h as u16,
+        ..inner
+    };
+    frame.render_widget(Paragraph::new(lines), stream_area);
+
+    if reserved > 0 {
+        let frac = pane.progress as f64 / 100.0;
+        let meter = Rect {
+            y: inner.y + stream_h as u16,
+            height: 1,
+            ..inner
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(theme::meter(frac, 10), theme::fg(color)),
+                Span::styled(format!(" {}%", pane.progress), theme::muted()),
+            ])),
+            meter,
+        );
+
+        let metrics = Rect {
+            y: inner.y + stream_h as u16 + 1,
+            height: 1,
+            ..inner
+        };
+        let text = format!(
+            "tok {}  iter {}/{}  ${:.2}  {}",
+            pane.token_label(),
+            pane.iter,
+            pane.max_iter,
+            pane.cost,
+            pane.worktree
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                wrap::truncate(&text, width),
+                theme::muted(),
+            ))),
+            metrics,
+        );
+    }
 }
 
 fn state_color(state: AgentState) -> theme::Color {
@@ -92,49 +142,79 @@ fn state_color(state: AgentState) -> theme::Color {
     }
 }
 
-fn render_tabs(app: &crate::App, frame: &mut Frame, area: Rect, panes: &[&Pane]) {
+fn render_tabs(app: &App, frame: &mut Frame, area: Rect, panes: &[&Pane]) {
     let focused = match app.focus {
         crate::Focus::Pane(i) => i,
         _ => 0,
     };
-    let mut header = String::new();
-    for (i, p) in panes.iter().enumerate() {
-        if i > 0 {
-            header.push(' ');
-        }
-        header.push_str(&format!("{}{}", p.state.glyph(), p.name));
-    }
     let rows = layout::rows(area, 2);
     if rows.len() < 2 {
         return;
     }
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    for (i, pane) in panes.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::raw(" "));
+        }
+        let label = format!(" {}{} ", pane.state.glyph(), pane.name);
+        spans.push(if i == focused {
+            Span::styled(label, theme::chip(theme::accent()))
+        } else {
+            Span::styled(label, theme::soft_chip(theme::dim()))
+        });
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), rows[0]);
+
+    if let Some(pane) = panes.get(focused) {
+        render_pane(app, frame, rows[1], pane, true);
+    }
+}
+
+fn render_grid_footer(app: &App, frame: &mut Frame, area: Rect) {
+    if area.height == 0 {
+        return;
+    }
+    fill(frame, area, theme::bar());
+    let left = vec![
+        Span::styled(
+            format!(" {} ", screens::count(app.panes.len(), "agent")),
+            theme::soft_chip(theme::violet()),
+        ),
+        Span::styled("  │  ", theme::fg(theme::border())),
+        Span::styled(
+            screens::count(app.running_jobs(), "job"),
+            theme::muted(),
+        ),
+        Span::styled("  │  ", theme::fg(theme::border())),
+        Span::styled(
+            format!("ctx {}%", (app.budget.token_frac() * 100.0).round() as u32),
+            theme::muted(),
+        ),
+    ];
+    let right = vec![
+        Span::styled("Tab focus", theme::key()),
+        Span::styled("  z zoom  x kill  Alt+A close ", theme::muted()),
+    ];
     frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(header, theme::fg(theme::accent())))),
-        rows[0],
+        Paragraph::new(screens::bar_line(left, right, area.width)),
+        Rect { height: 1, ..area },
     );
-    if let Some(p) = panes.get(focused) {
-        render_pane(app, frame, rows[1], p, true);
+    if area.height > 1 {
+        let hints = hint_bar(&[
+            ("1-4", "pane"),
+            ("]", "layout"),
+            ("p", "pause"),
+            ("enter", "send"),
+            ("esc", "cancel"),
+        ]);
+        frame.render_widget(
+            Paragraph::new(hints),
+            Rect {
+                y: area.y + 1,
+                height: 1,
+                ..area
+            },
+        );
     }
-}
-
-fn render_shared_prompt(app: &crate::App, frame: &mut Frame, area: Rect) {
-    if area.height == 0 {
-        return;
-    }
-    let text = format!("{} {}", glyph::PROMPT, app.prompt);
-    frame.render_widget(Paragraph::new(Line::from(Span::styled(text, theme::fg(theme::accent())))), area);
-}
-
-fn render_grid_footer(app: &crate::App, frame: &mut Frame, area: Rect) {
-    if area.height == 0 {
-        return;
-    }
-    let text = format!(
-        "agents {} | jobs {} | ctx {}% | {} | Tab focus  z zoom  x kill  Alt+A close",
-        app.panes.len(),
-        app.running_jobs(),
-        (app.budget.token_frac() * 100.0).round() as u32,
-        app.budget.money()
-    );
-    frame.render_widget(Paragraph::new(Line::from(Span::styled(text, theme::fg(theme::dim())))), area);
 }

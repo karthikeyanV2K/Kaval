@@ -21,13 +21,13 @@ use kaval_core::approval::{
 };
 use kaval_hooks::{HookEngine, HookEvent};
 use kaval_jobs::JobManager;
-use kaval_protocol::{Event, JobState, StopReason};
+use kaval_protocol::{BranchInfo, ContextItemInfo, Event, JobState, StopReason};
 use kaval_providers::{
     provider::Provider,
     types::{ChatRequest, ChatResponse, Message, Role as ProviderRole, StreamEvent, ToolCall},
 };
 use kaval_sandbox::Sandbox;
-use kaval_session::EventLog;
+use kaval_session::{EventLog, SessionId, SessionTree};
 use kaval_subagents::{PlanGate, Role, SubAgent, Swarm};
 use kaval_tools::Registry as ToolsRegistry;
 use tokio::sync::mpsc;
@@ -64,8 +64,12 @@ pub struct AgentLoop {
     tool_registry: ToolsRegistry,
     /// Provider chain with failover
     providers: Vec<Arc<dyn Provider>>,
-    /// Session event log
-    event_log: EventLog,
+    /// Session event log and the branch tree layered over it.
+    ///
+    /// The tree is behind a mutex because events are logged from `&self`
+    /// helpers (a turn appends while it streams), while branching itself is
+    /// driven from the engine's own mutable path.
+    session: std::sync::Mutex<SessionTree>,
     /// Context inspector
     inspector: Inspector,
     /// Token budget
@@ -124,7 +128,10 @@ impl AgentLoop {
         Self {
             tool_registry,
             providers,
-            event_log,
+            session: std::sync::Mutex::new(SessionTree::with_session_and_log(
+                SessionId(1),
+                event_log,
+            )),
             inspector,
             budget,
             job_manager,
@@ -210,6 +217,57 @@ impl AgentLoop {
         }
     }
 
+
+    /// Stream a context-inspector snapshot to the live sink.
+    pub fn emit_context(&self) {
+        if let Some(tx) = &self.sink {
+            let _ = tx.send(self.context_event());
+        }
+    }
+
+    /// Stream a session-tree snapshot to the live sink.
+    pub fn emit_session_tree(&self) {
+        if let Some(tx) = &self.sink {
+            let _ = tx.send(self.session_tree_event());
+        }
+    }
+
+    /// Builds an [`Event::Context`] snapshot from the live inspector.
+    fn context_event(&self) -> Event {
+        Event::Context {
+            items: aggregate_context(self.inspector.all()),
+            total_tokens: self.inspector.total_tokens(),
+            budget_tokens: self.budget.limit,
+        }
+    }
+
+    /// Builds an [`Event::SessionTree`] snapshot from the live branch tree.
+    ///
+    /// Each branch reports its own event count and the stop reason of its most
+    /// recent completed turn, so the tree component can show real progress
+    /// instead of placeholder labels.
+    fn session_tree_event(&self) -> Event {
+        let session = self.session.lock().unwrap();
+        let head = session.head();
+        let branches = session
+            .branches()
+            .into_iter()
+            .map(|branch| BranchInfo {
+                id: branch.id.0,
+                parent: branch.parent.map(|p| p.0),
+                fork_at: branch.fork_at.map(|e| e.0),
+                events: branch.events.len() as u64,
+                head: branch.id == head,
+                last_stop: branch.events.iter().rev().find_map(|id| {
+                    match session.log().event(*id).map(|entry| entry.event) {
+                        Some(Event::TurnComplete { stop }) => Some(stop),
+                        _ => None,
+                    }
+                }),
+            })
+            .collect();
+        Event::SessionTree { branches }
+    }
 
     /// The swarm roster as TUI pane entries (lead first, then the rest).
     ///
@@ -330,7 +388,7 @@ impl AgentLoop {
         self.emit_to(&tx, self.stats_event()).await;
 
         // Record the user's message in the session log.
-        self.event_log
+        self.session.lock().unwrap()
             .append(Event::TextDelta { text: user_text });
 
         // Run the turn loop
@@ -362,7 +420,7 @@ impl AgentLoop {
                     let err_event = Event::TurnComplete {
                         stop: StopReason::Error(e.to_string()),
                     };
-                    self.event_log.append(err_event.clone());
+                    self.session.lock().unwrap().append(err_event.clone());
                     let _ = tx.send(err_event).await;
                     return Ok(());
                 }
@@ -381,7 +439,7 @@ impl AgentLoop {
             if let Some(usage) = response.usage {
                 self.budget.record_cost(estimate_cost_usd(usage.total));
                 let ev = self.stats_event();
-                self.event_log.append(ev.clone());
+                self.session.lock().unwrap().append(ev.clone());
                 let _ = tx.send(ev).await;
             }
 
@@ -423,8 +481,16 @@ impl AgentLoop {
 
     /// Append `ev` to the session log and forward it on `tx`.
     async fn emit_to(&self, tx: &mpsc::Sender<Event>, ev: Event) {
-        self.event_log.append(ev.clone());
+        self.session.lock().unwrap().append(ev.clone());
         let _ = tx.send(ev).await;
+    }
+
+    /// Append `ev` to the session log without forwarding it.
+    ///
+    /// The engine fans events out on its own broadcast channel, so it needs a
+    /// way to record a turn's outcome after the turn future has finished.
+    pub(crate) fn log_event(&self, ev: Event) {
+        self.session.lock().unwrap().append(ev);
     }
 
     /// Build the chat request for the provider.
@@ -519,7 +585,7 @@ impl AgentLoop {
                 StreamEvent::TextDelta(delta) => {
                     content.push_str(&delta);
                     let ev = Event::TextDelta { text: delta };
-                    self.event_log.append(ev.clone());
+                    self.session.lock().unwrap().append(ev.clone());
                     let _ = tx.send(ev).await;
                 }
                 StreamEvent::ToolCallDelta {
@@ -692,7 +758,7 @@ impl AgentLoop {
         let _tool_id = self.inspector.add(ContextKind::ToolOutput, tool_tokens);
         self.budget.record(tool_tokens);
         let ev = self.stats_event();
-        self.event_log.append(ev.clone());
+        self.session.lock().unwrap().append(ev.clone());
         let _ = tx.send(ev).await;
 
         // Record tool finished
@@ -856,6 +922,42 @@ fn build_subagent_prompt(base: &str, agent: &str, worktree: Option<&std::path::P
         None => format!("You are sub-agent `{agent}`.\n\nTask: {base}"),
     }
 }
+/// Aggregates inspector items into one row per kind, in a stable display
+/// order (system prompt, transcript, tool output, file reads, summaries,
+/// plan). A session can log hundreds of transcript and tool items; the
+/// inspector shows their total per kind rather than an unreadable list.
+fn aggregate_context(items: Vec<&kaval_context::ContextItem>) -> Vec<ContextItemInfo> {
+    let mut rows: Vec<(u8, ContextItemInfo)> = Vec::new();
+    for item in items {
+        let (order, label) = match &item.kind {
+            ContextKind::System => (0, "system prompt"),
+            ContextKind::Transcript => (1, "transcript"),
+            ContextKind::ToolOutput => (2, "tool output"),
+            ContextKind::FileRead { .. } => (3, "file reads"),
+            ContextKind::Summary { .. } => (4, "summaries"),
+            ContextKind::Plan => (5, "plan"),
+        };
+        match rows.iter_mut().find(|(o, _)| *o == order) {
+            Some((_, row)) => {
+                row.count += 1;
+                row.tokens = row.tokens.saturating_add(item.tokens);
+                row.pinned |= item.pinned;
+            }
+            None => rows.push((
+                order,
+                ContextItemInfo {
+                    label: label.to_string(),
+                    count: 1,
+                    tokens: item.tokens,
+                    pinned: item.pinned,
+                },
+            )),
+        }
+    }
+    rows.sort_by_key(|(order, _)| *order);
+    rows.into_iter().map(|(_, row)| row).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,4 +1122,74 @@ mod tests {
         assert!(seen.contains("builder-1"), "builder-1 events missing: {seen:?}");
         assert!(seen.contains("builder-2"), "builder-2 events missing: {seen:?}");
         assert!(!seen.contains("lead"), "the lead must not run as a sub-agent");
-    }}
+    }
+
+    #[test]
+    fn context_rows_aggregate_by_kind_in_display_order() {
+        let mut inspector = Inspector::new();
+        // Tool output arrives before the second transcript item, so insertion
+        // order differs from display order.
+        let system = inspector.add(ContextKind::System, 800);
+        inspector.pin(system).unwrap();
+        inspector.add(ContextKind::ToolOutput, 900);
+        inspector.add(ContextKind::Transcript, 100);
+        inspector.add(ContextKind::Transcript, 140);
+
+        let rows = aggregate_context(inspector.all());
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, vec!["system prompt", "transcript", "tool output"]);
+        assert!(rows[0].pinned, "the pinned system prompt keeps its pin");
+        assert_eq!(rows[1].count, 2);
+        assert_eq!(rows[1].tokens, 240);
+        assert_eq!(rows[2].count, 1);
+        assert_eq!(rows[2].tokens, 900);
+    }
+
+    #[test]
+    fn context_snapshot_reports_live_totals() {
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider {
+            deltas: vec!["x"],
+            streams: Arc::new(AtomicUsize::new(0)),
+        });
+        let mut agent = test_loop(provider);
+        agent.inspector.add(ContextKind::System, 500);
+        agent.inspector.add(ContextKind::Transcript, 250);
+
+        match agent.context_event() {
+            Event::Context { items, total_tokens, budget_tokens } => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].label, "system prompt");
+                assert_eq!(items[1].count, 1);
+                assert_eq!(total_tokens, 750);
+                assert_eq!(budget_tokens, 100_000);
+            }
+            other => panic!("expected Context, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn session_tree_snapshot_reports_the_root_branch() {
+        let provider: Arc<dyn Provider> = Arc::new(ScriptedProvider {
+            deltas: vec!["ok"],
+            streams: Arc::new(AtomicUsize::new(0)),
+        });
+        let mut agent = test_loop(provider);
+        agent.turn("go".to_string()).await.unwrap();
+
+        match agent.session_tree_event() {
+            Event::SessionTree { branches } => {
+                assert_eq!(branches.len(), 1, "one root branch before any fork");
+                let root = &branches[0];
+                assert_eq!(root.id, 1);
+                assert!(root.parent.is_none() && root.fork_at.is_none());
+                assert!(root.head, "the root is the head until a fork is checked out");
+                assert!(root.events > 0, "the turn logged events: {root:?}");
+                assert!(
+                    matches!(root.last_stop, Some(StopReason::EndTurn)),
+                    "the completed turn is reflected: {root:?}"
+                );
+            }
+            other => panic!("expected SessionTree, got {other:?}"),
+        }
+    }
+}

@@ -152,14 +152,16 @@ impl Todo {
     }
 }
 
-/// A context-window item shown in the inspector.
+/// A context-window row shown in the inspector: one kind of item, summed.
 #[derive(Debug, Clone)]
 pub struct ContextItem {
-    /// Item label.
+    /// Row label, e.g. `transcript`.
     pub label: String,
-    /// Size in kilobytes.
-    pub kb: f32,
-    /// Whether the item is pinned.
+    /// How many context items the row aggregates.
+    pub count: u32,
+    /// Token total for those items.
+    pub tokens: u64,
+    /// Whether any of them is pinned.
     pub pinned: bool,
 }
 

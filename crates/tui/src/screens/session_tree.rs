@@ -5,32 +5,29 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::screens::{hint_bar, modal};
+use crate::screens::{hint_bar, modal_fit};
 use crate::state::SessionNode;
 use crate::theme::{self, glyph};
 
 /// Renders the session tree overlay.
 pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
-    let inner = modal(frame, area, 80, 76, "Session tree");
-    if inner.height == 0 {
-        return;
-    }
-
     let mut lines: Vec<Line<'static>> = Vec::new();
     for root in &app.sessions {
         push_node(&mut lines, root, "", None);
     }
     if lines.is_empty() {
-        lines.push(Line::from(Span::styled("(no sessions)", theme::muted())));
+        lines.push(Line::from(Span::styled("(no sessions yet)", theme::muted())));
     }
+
+    // One root branch is two rows in total, not the whole screen.
+    let content_rows = lines.len() as u16 + 2;
+    let inner = modal_fit(frame, area, 80, content_rows, "Session tree");
+    if inner.height == 0 {
+        return;
+    }
+
     lines.push(Line::from(""));
-    lines.push(hint_bar(&[
-        ("enter", "switch"),
-        ("f", "fork"),
-        ("d", "diff"),
-        ("r", "rewind"),
-        ("esc", "close"),
-    ]));
+    lines.push(hint_bar(&[("esc", "close")]));
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
@@ -57,6 +54,8 @@ fn push_node(lines: &mut Vec<Line<'static>>, node: &SessionNode, prefix: &str, l
     if let Some(outcome) = &node.outcome {
         let color = if outcome.contains('✗') {
             theme::danger()
+        } else if outcome.contains('⊘') {
+            theme::warning()
         } else {
             theme::success()
         };

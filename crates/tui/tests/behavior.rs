@@ -635,3 +635,59 @@ fn empty_context_title_has_no_negative_zero() {
     }, 100, 30);
     assert!(!out.contains("-0k"), "{out}");
 }
+
+#[test]
+fn context_snapshot_fills_the_inspector() {
+    let mut app = App::new();
+    app.handle_event(Event::Context {
+        items: vec![
+            kaval_protocol::ContextItemInfo { label: "system prompt".into(), count: 1, tokens: 800, pinned: true },
+            kaval_protocol::ContextItemInfo { label: "transcript".into(), count: 12, tokens: 2_400, pinned: false },
+        ],
+        total_tokens: 3_200,
+        budget_tokens: 200_000,
+    });
+    assert_eq!(app.context.len(), 2);
+    assert_eq!(app.context[1].label, "transcript");
+    assert_eq!(app.context[1].count, 12);
+    assert_eq!(app.context_tokens(), 3_200);
+    // The screen measures against the engine's real budget, not the default.
+    assert_eq!(app.budget.token_budget, 200_000);
+}
+
+#[test]
+fn session_tree_snapshot_nests_forks_and_marks_the_head() {
+    let mut app = App::new();
+    app.handle_event(Event::SessionTree {
+        branches: vec![
+            kaval_protocol::BranchInfo {
+                id: 1,
+                parent: None,
+                fork_at: None,
+                events: 12,
+                head: false,
+                last_stop: Some(StopReason::EndTurn),
+            },
+            kaval_protocol::BranchInfo {
+                id: 2,
+                parent: Some(1),
+                fork_at: Some(9),
+                events: 4,
+                head: true,
+                last_stop: Some(StopReason::Cancelled),
+            },
+        ],
+    });
+    assert_eq!(app.sessions.len(), 1, "one root: {:?}", app.sessions);
+    let root = &app.sessions[0];
+    assert!(root.label.starts_with("main"), "{:?}", root.label);
+    assert!(root.label.contains("12 events"), "{:?}", root.label);
+    assert_eq!(root.outcome.as_deref(), Some("✓ done"));
+    assert_eq!(root.children.len(), 1);
+    let fork = &root.children[0];
+    assert!(fork.label.contains("branch-2"), "{:?}", fork.label);
+    assert!(fork.label.contains("from event-9"), "{:?}", fork.label);
+    assert!(fork.current, "the head branch is the current one");
+    assert!(!root.current);
+    assert!(fork.outcome.as_deref().unwrap_or("").contains("cancelled"));
+}

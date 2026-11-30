@@ -168,3 +168,98 @@ fn empty_jobs_and_sessions_explain_themselves() {
     let out = render_to_string(&app, 100, 30);
     assert!(out.contains("no sessions"), "{out}");
 }
+
+/// Asserts the frame is exactly the requested size and nothing overflows it.
+fn assert_frame_size(out: &str, width: u16, height: u16) {
+    // `lines()` drops a trailing blank row, so split on the separator instead.
+    assert_eq!(out.split('\n').count(), height as usize, "wrong height\n{out}");
+    for line in out.lines() {
+        assert!(
+            line.chars().count() <= width as usize,
+            "line is {} cols wide, over {width}: {line:?}",
+            line.chars().count()
+        );
+    }
+}
+
+#[test]
+fn main_screen_fits_80x24() {
+    let out = render_to_string(&mock::main_app(), 80, 24);
+    assert_frame_size(&out, 80, 24);
+    for needle in ["kaval", "TASKS", "JOBS", "cargo test", "input", "1 job"] {
+        assert!(out.contains(needle), "80x24: missing {needle}\n{out}");
+    }
+    // The dock is short here (6 body rows), so it drops whole sections rather
+    // than ending on a header with its rows cut off.
+    let lines: Vec<&str> = out.lines().collect();
+    let top = lines.iter().position(|l| l.contains("monitor")).expect("dock");
+    let bottom = lines
+        .iter()
+        .rposition(|l| l.starts_with('╰'))
+        .expect("dock bottom");
+    let body: Vec<&&str> = lines[top + 1..bottom].iter().collect();
+    let last = body.last().expect("dock body");
+    assert!(!last.trim_end_matches('│').trim().is_empty(), "dock ends blank\n{out}");
+    for (i, line) in body.iter().enumerate() {
+        let is_header = line.contains("TASKS") || line.contains("JOBS") || line.contains("ACTIVITY");
+        if is_header {
+            let has_row = body[i + 1..]
+                .iter()
+                .any(|l| !l.contains('─') && l.trim_end_matches('│').trim().len() > 2);
+            assert!(has_row, "header `{}` has no rows under it\n{out}", line.trim());
+        }
+    }
+}
+
+#[test]
+fn context_inspector_reads_a_live_snapshot_at_80x24() {
+    use kaval_protocol::{ContextItemInfo, Event};
+    use kaval_tui::app::Overlay;
+    let mut app = kaval_tui::App::new();
+    app.overlay = Overlay::Context;
+    app.handle_event(Event::Context {
+        items: vec![
+            ContextItemInfo { label: "system prompt".into(), count: 1, tokens: 812, pinned: true },
+            ContextItemInfo { label: "transcript".into(), count: 24, tokens: 4_210, pinned: false },
+            ContextItemInfo { label: "tool output".into(), count: 6, tokens: 9_930, pinned: false },
+        ],
+        total_tokens: 14_952,
+        budget_tokens: 200_000,
+    });
+    let out = render_to_string(&app, 80, 24);
+    assert_frame_size(&out, 80, 24);
+    for needle in ["Context", "14k / 200k tokens", "×24", "4.2k", "7% of 200k", "pinned"] {
+        assert!(out.contains(needle), "missing {needle}\n{out}");
+    }
+    let top = out.lines().position(|l| l.contains("Context")).expect("title");
+    let rows: Vec<&str> = out.lines().collect();
+    let bottom = rows.iter().rposition(|l| l.contains('╰')).expect("bottom");
+    assert!(bottom - top < 12, "modal is {} rows tall\n{out}", bottom - top);
+}
+
+#[test]
+fn session_tree_reads_a_live_snapshot_at_80x24() {
+    use kaval_protocol::{BranchInfo, Event, StopReason};
+    use kaval_tui::app::Overlay;
+    let mut app = kaval_tui::App::new();
+    app.overlay = Overlay::SessionTree;
+    app.handle_event(Event::SessionTree {
+        branches: vec![BranchInfo {
+            id: 1,
+            parent: None,
+            fork_at: None,
+            events: 137,
+            head: true,
+            last_stop: Some(StopReason::EndTurn),
+        }],
+    });
+    let out = render_to_string(&app, 80, 24);
+    assert_frame_size(&out, 80, 24);
+    for needle in ["Session tree", "main", "137 events", "✓ done", "current"] {
+        assert!(out.contains(needle), "missing {needle}\n{out}");
+    }
+    let top = out.lines().position(|l| l.contains("Session tree")).expect("title");
+    let rows: Vec<&str> = out.lines().collect();
+    let bottom = rows.iter().rposition(|l| l.contains('╰')).expect("bottom");
+    assert!(bottom - top < 8, "modal is {} rows tall\n{out}", bottom - top);
+}

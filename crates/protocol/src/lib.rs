@@ -68,6 +68,29 @@ pub enum Event {
         #[serde(rename = "payload")]
         event: Box<Event>,
     },
+    /// Snapshot of the context inspector: what is in the window and what it
+    /// costs.
+    ///
+    /// Emitted with the engine's refresh and again when a turn ends, so an
+    /// inspector opened at any point shows the live window rather than a stale
+    /// list. Rows are aggregated by kind; `count` is how many items the row
+    /// stands for.
+    Context {
+        /// Rows in display order (system prompt first).
+        items: Vec<ContextItemInfo>,
+        /// Token total across every item.
+        total_tokens: u64,
+        /// Token budget the window is measured against.
+        budget_tokens: u64,
+    },
+    /// Snapshot of the session tree: the branches of this session's event log.
+    ///
+    /// Replaced wholesale on every refresh; the branch flagged `head` receives
+    /// new events.
+    SessionTree {
+        /// Every branch, ordered by id.
+        branches: Vec<BranchInfo>,
+    },
     /// Available providers and whether each has a key configured.
     Providers { providers: Vec<ProviderInfo> },
     /// Models offered by the active provider. `stale` is true when the list
@@ -105,6 +128,36 @@ pub enum JobState {
     Running,
     Completed { exit_code: i32 },
     Failed { exit_code: i32 },
+}
+
+/// One row of the context inspector: the items of one kind, summed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextItemInfo {
+    /// Short human label, e.g. `transcript`.
+    pub label: String,
+    /// How many context items this row aggregates.
+    pub count: u32,
+    /// Token total across those items.
+    pub tokens: u64,
+    /// Whether any aggregated item is pinned (never evicted).
+    pub pinned: bool,
+}
+
+/// One branch of the session tree.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BranchInfo {
+    /// Branch id, dense from 1.
+    pub id: u64,
+    /// Parent branch id, `None` for the root branch.
+    pub parent: Option<u64>,
+    /// Event the branch forked at, `None` for the root branch.
+    pub fork_at: Option<u64>,
+    /// Events on the branch, including the history inherited at its fork.
+    pub events: u64,
+    /// Whether this branch receives new events.
+    pub head: bool,
+    /// How the branch's most recent turn ended, if a turn has finished on it.
+    pub last_stop: Option<StopReason>,
 }
 
 /// Static description of a tool.
@@ -172,6 +225,82 @@ mod tests {
                 assert_eq!(running_jobs, 3);
             }
             other => panic!("expected Stats, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn context_event_serde_round_trip() {
+        let ev = Event::Context {
+            items: vec![
+                ContextItemInfo {
+                    label: "system prompt".to_string(),
+                    count: 1,
+                    tokens: 820,
+                    pinned: true,
+                },
+                ContextItemInfo {
+                    label: "transcript".to_string(),
+                    count: 6,
+                    tokens: 1_240,
+                    pinned: false,
+                },
+            ],
+            total_tokens: 2_060,
+            budget_tokens: 200_000,
+        };
+        let json = serde_json::to_string(&ev).expect("serialize");
+        assert!(json.contains(r#""event":"context""#), "json was {json}");
+        assert!(json.contains(r#""budget_tokens":200000"#), "json was {json}");
+
+        let back: Event = serde_json::from_str(&json).expect("deserialize");
+        match back {
+            Event::Context { items, total_tokens, budget_tokens } => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[1].label, "transcript");
+                assert_eq!(items[1].count, 6);
+                assert_eq!(items[1].tokens, 1_240);
+                assert_eq!(total_tokens, 2_060);
+                assert_eq!(budget_tokens, 200_000);
+            }
+            other => panic!("expected Context, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_tree_event_serde_round_trip() {
+        let ev = Event::SessionTree {
+            branches: vec![
+                BranchInfo {
+                    id: 1,
+                    parent: None,
+                    fork_at: None,
+                    events: 12,
+                    head: false,
+                    last_stop: Some(StopReason::EndTurn),
+                },
+                BranchInfo {
+                    id: 2,
+                    parent: Some(1),
+                    fork_at: Some(9),
+                    events: 4,
+                    head: true,
+                    last_stop: None,
+                },
+            ],
+        };
+        let json = serde_json::to_string(&ev).expect("serialize");
+        assert!(json.contains(r#""event":"session_tree""#), "json was {json}");
+
+        let back: Event = serde_json::from_str(&json).expect("deserialize");
+        match back {
+            Event::SessionTree { branches } => {
+                assert_eq!(branches.len(), 2);
+                assert_eq!(branches[0].events, 12);
+                assert_eq!(branches[1].fork_at, Some(9));
+                assert!(branches[1].head);
+                assert!(matches!(branches[0].last_stop, Some(StopReason::EndTurn)));
+            }
+            other => panic!("expected SessionTree, got {other:?}"),
         }
     }
 

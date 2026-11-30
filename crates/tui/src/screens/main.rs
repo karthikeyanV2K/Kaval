@@ -272,12 +272,22 @@ fn render_expanded_dock(app: &App, frame: &mut Frame, area: Rect) {
     if inner.height == 0 {
         return;
     }
-    let lines = dock_lines(app, inner.width);
+    let lines = dock_lines_fit(app, inner.width, inner.height as usize);
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// Body of the expanded dock: tasks, activity (only while a tool runs), jobs, poll.
 fn dock_lines(app: &App, body_width: u16) -> Vec<Line<'static>> {
+    dock_lines_fit(app, body_width, usize::MAX)
+}
+
+/// Dock body limited to `max_rows`.
+///
+/// Durable state (tasks, jobs) is placed first and the ephemeral activity
+/// strip last, so a short terminal drops whole sections instead of clipping a
+/// section header in half. At 80x24 the dock gets 8 rows, which is enough for
+/// the task list and the job row but not for the activity strip.
+fn dock_lines_fit(app: &App, body_width: u16, max_rows: usize) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     if app.todos.is_empty() {
@@ -315,45 +325,18 @@ fn dock_lines(app: &App, body_width: u16) -> Vec<Line<'static>> {
         }
     }
 
-    // Finished calls already appear in the transcript; the strip only earns
-    // its rows while a tool is actually running.
-    let tool_running = app
-        .transcript
-        .iter()
-        .any(|l| matches!(l, TranscriptLine::ToolRunning { .. }));
-    if tool_running {
-        if !lines.is_empty() {
-            lines.push(rule(body_width));
-        }
-        lines.push(section("ACTIVITY", "recent"));
-        for entry in app.transcript.iter().rev().take(3).rev() {
-            let (mark, color, text) = match entry {
-                TranscriptLine::ToolDone { name, detail } => {
-                    (glyph::DONE, theme::success(), format!("{name}  {detail}"))
-                }
-                TranscriptLine::ToolRunning { name, detail, .. } => (
-                    theme::spinner(app.tick),
-                    theme::accent(),
-                    format!("{name}  {detail}"),
-                ),
-                TranscriptLine::User(t) => (glyph::YOU, theme::accent(), t.clone()),
-                TranscriptLine::Assistant(t) => (glyph::AGENT, theme::accent(), t.clone()),
-                TranscriptLine::Plan(t) => (glyph::PLAN, theme::warning(), t.clone()),
-                TranscriptLine::Note(t) => (glyph::BULLET, theme::dim(), t.clone()),
-            };
-            lines.push(Line::from(vec![
-                Span::styled(format!(" {mark} "), theme::fg(color)),
-                Span::styled(
-                    wrap::one_line(&text, (body_width as usize).saturating_sub(4)),
-                    theme::muted(),
-                ),
-            ]));
-        }
-    }
-
     if !app.jobs.is_empty() {
-        if !lines.is_empty() {
+        // The rule is a separator, not content: give it up before giving up
+        // the job row on a short dock.
+        let sep = usize::from(!lines.is_empty());
+        let with_rule = lines.len() + sep + 1 + app.jobs.len();
+        let show = with_rule <= max_rows || lines.len() + 1 + app.jobs.len() <= max_rows;
+        if show && with_rule <= max_rows {
             lines.push(rule(body_width));
+        }
+        if !show {
+            lines.truncate(max_rows);
+            return lines;
         }
         lines.push(section(
             "JOBS",
@@ -391,28 +374,73 @@ fn dock_lines(app: &App, body_width: u16) -> Vec<Line<'static>> {
         }
     }
 
+    // The poll line repeats the running job's id and age, so it is the first
+    // thing to give up when the dock is short.
     if let Some(job) = app
         .jobs
         .iter()
         .find(|j| matches!(j.state, kaval_protocol::JobState::Running))
     {
-        if !lines.is_empty() {
-            lines.push(rule(body_width));
-        }
-        lines.push(Line::from(vec![
-            Span::styled("POLL", theme::bold_fg(theme::accent())),
-            Span::styled(
-                format!(
-                    "  polling {}  {:02}:{:02}",
-                    job.display_id(),
-                    job.age_secs / 60,
-                    job.age_secs % 60,
+        if lines.len() + 2 <= max_rows {
+            if !lines.is_empty() {
+                lines.push(rule(body_width));
+            }
+            lines.push(Line::from(vec![
+                Span::styled("POLL", theme::bold_fg(theme::accent())),
+                Span::styled(
+                    format!(
+                        "  polling {}  {:02}:{:02}",
+                        job.display_id(),
+                        job.age_secs / 60,
+                        job.age_secs % 60,
+                    ),
+                    theme::muted(),
                 ),
-                theme::muted(),
-            ),
-        ]));
+            ]));
+        }
     }
 
+    // Finished calls already appear in the transcript; the strip only earns
+    // its rows while a tool is actually running, and only when they are left
+    // over after the task list and the jobs.
+    let tool_running = app
+        .transcript
+        .iter()
+        .any(|l| matches!(l, TranscriptLine::ToolRunning { .. }));
+    if tool_running {
+        let recent: Vec<&TranscriptLine> = app.transcript.iter().rev().take(3).rev().collect();
+        if !recent.is_empty() && lines.len() + 2 + recent.len() <= max_rows {
+            if !lines.is_empty() {
+                lines.push(rule(body_width));
+            }
+            lines.push(section("ACTIVITY", "recent"));
+            for entry in recent {
+                let (mark, color, text) = match entry {
+                    TranscriptLine::ToolDone { name, detail } => {
+                        (glyph::DONE, theme::success(), format!("{name}  {detail}"))
+                    }
+                    TranscriptLine::ToolRunning { name, detail, .. } => (
+                        theme::spinner(app.tick),
+                        theme::accent(),
+                        format!("{name}  {detail}"),
+                    ),
+                    TranscriptLine::User(t) => (glyph::YOU, theme::accent(), t.clone()),
+                    TranscriptLine::Assistant(t) => (glyph::AGENT, theme::accent(), t.clone()),
+                    TranscriptLine::Plan(t) => (glyph::PLAN, theme::warning(), t.clone()),
+                    TranscriptLine::Note(t) => (glyph::BULLET, theme::dim(), t.clone()),
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {mark} "), theme::fg(color)),
+                    Span::styled(
+                        wrap::one_line(&text, (body_width as usize).saturating_sub(4)),
+                        theme::muted(),
+                    ),
+                ]));
+            }
+        }
+    }
+
+    lines.truncate(max_rows);
     lines
 }
 

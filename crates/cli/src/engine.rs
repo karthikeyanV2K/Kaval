@@ -102,6 +102,11 @@ pub fn spawn(
                     _ = stats_tick.tick() => {
                         announce_new_jobs(&jobs, &mut announced, &ev_tx);
                         agent.emit_stats();
+                        // The inspector and the session tree change as the
+                        // agent works, so both overlays are refreshed on the
+                        // same once-a-second beat as the header.
+                        agent.emit_context();
+                        agent.emit_session_tree();
                         continue
                     }
                 }
@@ -114,32 +119,53 @@ pub fn spawn(
             // producing agent id and forwarded on the broadcast bus.
             let swarm_handle = agent.spawn_swarm_tasks(swarm_tx.clone(), text.clone());
             let cancel = agent.begin_turn();
-            let fut = agent.turn_inner(text);
-            tokio::pin!(fut);
-            loop {
-                tokio::select! {
-                    res = &mut fut => {
-                        if let Err(e) = res {
-                            let _ = ev_tx.send(Event::TurnComplete { stop: StopReason::Error(e.to_string()) });
+            let mut turn_error: Option<String> = None;
+            {
+                // The turn future holds `agent` mutably; the scope ends the
+                // borrow so the snapshots below can read the finished state.
+                let fut = agent.turn_inner(text);
+                tokio::pin!(fut);
+                loop {
+                    tokio::select! {
+                        res = &mut fut => {
+                            // Reported below, through the session log, so the
+                            // tree's branch outcome reflects a failed turn.
+                            if let Err(e) = res {
+                                turn_error = Some(e.to_string());
+                            }
+                            break;
                         }
-                        break;
+                        op = ops_rx.recv() => match op {
+                            None => { cancel.cancel(); }
+                            Some(Op::Cancel) => cancel.cancel(),
+                            Some(Op::SendUserMessage { text }) => queue.push_back(text),
+                            Some(Op::Approve { id, allow }) => {
+                                let _ = approvals.resolve(&id, allow).await;
+                            }
+                            Some(Op::SetApiKey { provider, api_key }) => {
+                                store_api_key(&ev_tx, &provider, &api_key);
+                            }
+                        },
+                        got = job_rx.recv() => { if let Ok(e) = got { announce_job(&ev_tx, &e); pending_jobs.push_back(e); } }
+                        // A job started by this turn's shell call shows up at once.
+                        _ = stats_tick.tick() => announce_new_jobs(&jobs, &mut announced, &ev_tx),
                     }
-                    op = ops_rx.recv() => match op {
-                        None => { cancel.cancel(); }
-                        Some(Op::Cancel) => cancel.cancel(),
-                        Some(Op::SendUserMessage { text }) => queue.push_back(text),
-                        Some(Op::Approve { id, allow }) => {
-                            let _ = approvals.resolve(&id, allow).await;
-                        }
-                        Some(Op::SetApiKey { provider, api_key }) => {
-                            store_api_key(&ev_tx, &provider, &api_key);
-                        }
-                    },
-                    got = job_rx.recv() => { if let Ok(e) = got { announce_job(&ev_tx, &e); pending_jobs.push_back(e); } }
-                    // A job started by this turn's shell call shows up at once.
-                    _ = stats_tick.tick() => announce_new_jobs(&jobs, &mut announced, &ev_tx),
                 }
             }
+            if let Some(err) = turn_error {
+                let ev = Event::TurnComplete {
+                    stop: StopReason::Error(err),
+                };
+                agent.log_event(ev.clone());
+                let _ = ev_tx.send(ev);
+            }
+
+            // Refresh the inspector and tree snapshots now that the turn is
+            // over, so an overlay opened at this point already shows it.
+            agent.emit_stats();
+            agent.emit_context();
+            agent.emit_session_tree();
+
             // Let the sub-agent turns finish before picking up the next message.
             if let Err(e) = swarm_handle.await {
                 info!("swarm task error: {e}");

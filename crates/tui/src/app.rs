@@ -269,7 +269,68 @@ impl App {
             Event::Models { models, stale } => {
                 self.apply_models(models, stale);
             }
+            Event::Context { items, total_tokens: _, budget_tokens } => {
+                self.apply_context(items, budget_tokens);
+            }
+            Event::SessionTree { branches } => {
+                self.apply_session_tree(&branches);
+            }
         }
+    }
+
+    /// Replaces the context-inspector rows with the engine's snapshot.
+    ///
+    /// The token budget comes from the same snapshot so the screen measures
+    /// the window against the limit the engine is actually enforcing.
+    fn apply_context(&mut self, items: Vec<kaval_protocol::ContextItemInfo>, budget_tokens: u64) {
+        self.context = items
+            .into_iter()
+            .map(|i| crate::state::ContextItem {
+                label: i.label,
+                count: i.count,
+                tokens: i.tokens,
+                pinned: i.pinned,
+            })
+            .collect();
+        if budget_tokens > 0 {
+            self.budget.token_budget = budget_tokens;
+        }
+    }
+
+    /// Rebuilds the session tree from the engine's branch snapshot.
+    ///
+    /// Branches are reported flat (each with its parent), so they are nested
+    /// here: the root branch is the trunk and every fork hangs off its parent.
+    fn apply_session_tree(&mut self, branches: &[kaval_protocol::BranchInfo]) {
+        fn node(branches: &[kaval_protocol::BranchInfo], b: &kaval_protocol::BranchInfo) -> SessionNode {
+            let mut label = if b.parent.is_none() {
+                "main".to_string()
+            } else {
+                format!("branch-{}", b.id)
+            };
+            label.push_str(&format!(
+                "  {}",
+                crate::screens::count(b.events as usize, "event")
+            ));
+            if let Some(at) = b.fork_at {
+                label.push_str(&format!(" from event-{at}"));
+            }
+            SessionNode {
+                label,
+                children: branches
+                    .iter()
+                    .filter(|c| c.parent == Some(b.id))
+                    .map(|c| node(branches, c))
+                    .collect(),
+                outcome: b.last_stop.as_ref().map(outcome_label),
+                current: b.head,
+            }
+        }
+        self.sessions = branches
+            .iter()
+            .filter(|b| b.parent.is_none())
+            .map(|b| node(branches, b))
+            .collect();
     }
 
     /// Replaces the model-picker list with the engine's snapshot.
@@ -390,6 +451,8 @@ impl App {
             Event::Models { models, stale } => {
                 self.apply_models(models, stale);
             }
+            // Global snapshots, not per-agent stream content.
+            Event::Context { .. } | Event::SessionTree { .. } => {}
         }
         true
     }
@@ -863,9 +926,9 @@ impl App {
         self.todos.iter().filter(|t| t.state == TodoState::Done).count()
     }
 
-    /// Total context size in KB.
-    pub fn context_kb(&self) -> f32 {
-        self.context.iter().fold(0.0_f32, |acc, c| acc + c.kb)
+    /// Total context size in tokens, as reported by the inspector.
+    pub fn context_tokens(&self) -> u64 {
+        self.context.iter().map(|c| c.tokens).sum()
     }
 
     /// `true` when the dock has any content to show.
@@ -874,6 +937,17 @@ impl App {
             || !self.transcript.is_empty()
             || !self.jobs.is_empty()
             || self.running_jobs() > 0
+    }
+}
+
+/// Short result label for a branch's most recent turn, used by the session
+/// tree (a check for a clean finish, a cross for a failure, a bar for cancel).
+fn outcome_label(stop: &StopReason) -> String {
+    match stop {
+        StopReason::EndTurn => "\u{2713} done".to_string(),
+        StopReason::MaxIterations => "\u{2717} max iterations".to_string(),
+        StopReason::Cancelled => "\u{2298} cancelled".to_string(),
+        StopReason::Error(_) => "\u{2717} failed".to_string(),
     }
 }
 

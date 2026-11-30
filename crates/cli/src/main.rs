@@ -17,9 +17,7 @@ use kaval_jobs::JobManager;
 use kaval_protocol::Op;
 use kaval_providers::{
     adapters::{Anthropic, Gemini, OpenAiChat},
-    failover::{RetryPolicy, failover},
     provider::Provider,
-    types::{ChatRequest, ChatResponse, Message, Role as ProviderRole, ToolCall},
 };
 use kaval_sandbox::{create as create_sandbox};
 use kaval_session::EventLog;
@@ -27,7 +25,6 @@ use kaval_subagents::{AgentSpec, Limits, PlanGate, Role, Swarm};
 use kaval_tools::Registry as ToolsRegistry;
 use kaval_tui::{App, state::OpOutcome};
 use ratatui::{Terminal, backend::CrosstermBackend};
-use tokio::time::interval;
 use tracing::info;
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
@@ -177,9 +174,10 @@ async fn main() -> anyhow::Result<()> {
     let hook_engine = HookEngine::new();
 
     // Create agent loop
-    let mut agent_loop = AgentLoop::new(
+    let agent_loop = AgentLoop::new(
         tool_registry,
         provider_chain,
+        model.clone(),
         event_log,
         inspector,
         budget,
@@ -193,7 +191,7 @@ async fn main() -> anyhow::Result<()> {
     if args.headless {
         run_headless(agent_loop, args.prompt).await?;
     } else {
-        run_tui(agent_loop, args.prompt).await?;
+        run_tui(agent_loop, args.prompt, model, provider.label().to_string()).await?;
     }
 
     Ok(())
@@ -297,8 +295,42 @@ async fn run_headless(mut agent_loop: AgentLoop, initial_prompt: Option<String>)
     Ok(())
 }
 
+/// A turn in flight: the loop travels with the future and comes back when the
+/// turn ends, so the UI owns the work instead of borrowing the loop.
+type TurnOutcome = (AgentLoop, anyhow::Result<Vec<kaval_protocol::Event>>);
+type TurnFuture = std::pin::Pin<Box<dyn std::future::Future<Output = TurnOutcome>>>;
+
+/// Hand `text` to the engine as a background turn.
+///
+/// Nothing is awaited here: the future is stored and advanced by the event
+/// loop, which keeps input, animation and `esc` responsive while the agent
+/// waits on a provider or a tool.
+fn start_turn(
+    agent: &mut Option<AgentLoop>,
+    turn: &mut Option<TurnFuture>,
+    text: String,
+    app: &mut App,
+) {
+    if turn.is_some() {
+        app.transcript.push(kaval_tui::state::TranscriptLine::Note(
+            "still working — esc cancels the current turn".to_string(),
+        ));
+        return;
+    }
+    let Some(agent) = agent.take() else {
+        return;
+    };
+    app.busy = true;
+    *turn = Some(Box::pin(agent.into_turn(text)));
+}
+
 /// Run with TUI.
-async fn run_tui(mut agent_loop: AgentLoop, initial_prompt: Option<String>) -> anyhow::Result<()> {
+async fn run_tui(
+    agent_loop: AgentLoop,
+    initial_prompt: Option<String>,
+    model: String,
+    provider: String,
+) -> anyhow::Result<()> {
     // Setup terminal
     enable_raw_mode()?;
     let mut stdout = std::io::stdout();
@@ -306,73 +338,87 @@ async fn run_tui(mut agent_loop: AgentLoop, initial_prompt: Option<String>) -> a
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    // Create TUI app
+    // Create TUI app, seeded with the live model/provider for the app bar.
     let mut app = App::new();
+    app.model = model;
+    app.provider = provider;
 
-    // Send initial prompt if provided
+    let mut agent = Some(agent_loop);
+    // Taken before the loop can be moved into a turn; valid for every turn.
+    let cancel = agent
+        .as_ref()
+        .map(|loop_| loop_.cancel_token())
+        .expect("agent loop present");
+    let mut turn: Option<TurnFuture> = None;
+
     if let Some(prompt) = initial_prompt {
-        app.transcript.push(kaval_tui::state::TranscriptLine::User(prompt.clone()));
-        let _ = agent_loop.turn(prompt).await?;
+        app.transcript
+            .push(kaval_tui::state::TranscriptLine::User(prompt.clone()));
+        start_turn(&mut agent, &mut turn, prompt, &mut app);
     }
 
-    // Event loop
-    let _tick_interval = interval(std::time::Duration::from_millis(33)); // ~30 fps
     let mut last_tick = Instant::now();
 
     loop {
-        // Handle crossterm events
+        // Input first: the turn never sits between the key press and the draw.
         if event::poll(std::time::Duration::from_millis(10))? {
-            match event::read()? {
-                CrosstermEvent::Key(key) => {
-                    // Handle global quit keys
-                    if matches!(key.code, crossterm::event::KeyCode::Char('c') | crossterm::event::KeyCode::Char('q')
-                        if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL)) {
-                        // Ctrl+C or Ctrl+Q - cancel turn and shutdown
-                        agent_loop.cancel_turn();
-                        break;
-                    }
-
-                    // Pass to TUI app
-                    let outcome = app.handle_key(key);
-
-                    // Forward any Op to agent loop
-                    if let OpOutcome::Send(op) = outcome {
-                        match op {
-                            Op::SendUserMessage { text } => {
-                                let events = agent_loop.turn(text).await?;
-                                for event in events {
-                                    app.handle_event(event);
-                                }
-                            }
-                            Op::Cancel => {
-                                agent_loop.cancel_turn();
-                            }
-                            Op::Approve { id, allow } => {
-                                // Handle approval (not implemented in v1)
-                                info!("Approval: {} -> {}", id, allow);
-                            }
+            if let CrosstermEvent::Key(key) = event::read()? {
+                let quit = key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL)
+                    && matches!(
+                        key.code,
+                        crossterm::event::KeyCode::Char('c') | crossterm::event::KeyCode::Char('q')
+                    );
+                if quit {
+                    cancel.cancel();
+                    break;
+                }
+                if let OpOutcome::Send(op) = app.handle_key(key) {
+                    match op {
+                        Op::SendUserMessage { text } => {
+                            start_turn(&mut agent, &mut turn, text, &mut app)
                         }
+                        Op::Cancel => cancel.cancel(),
+                        Op::Approve { id, allow } => info!("Approval: {} -> {}", id, allow),
                     }
                 }
-                CrosstermEvent::Resize(_, _) => {
-                    // Terminal resize handled automatically by ratatui
-                }
-                _ => {}
             }
         }
 
-        // Periodic tick
+        // Advance the in-flight turn, yielding to the loop every frame.
+        if let Some(fut) = turn.as_mut() {
+            tokio::select! {
+                (finished, result) = fut => {
+                    agent = Some(finished);
+                    turn = None;
+                    app.busy = false;
+                    match result {
+                        Ok(events) => {
+                            for event in events {
+                                app.handle_event(event);
+                            }
+                        }
+                        Err(err) => app.error = Some(err.to_string()),
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(16)) => {}
+            }
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+        }
+
         if last_tick.elapsed() >= std::time::Duration::from_millis(33) {
             app.tick();
             last_tick = Instant::now();
         }
 
-        // Render
         terminal.draw(|f| app.render(f))?;
     }
 
-    // Graceful shutdown
-    agent_loop.shutdown().await?;
+    if let Some(mut finished) = agent {
+        finished.shutdown().await?;
+    }
 
     // Restore terminal
     disable_raw_mode()?;

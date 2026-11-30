@@ -4,4 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "kaval_mock_llm"
+path = "src/lib.rs"
+
+[[bin]]
+name = "kaval-mock-llm"
+path = "src/main.rs"
+
 [dependencies]

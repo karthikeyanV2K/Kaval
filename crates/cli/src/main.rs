@@ -197,10 +197,19 @@ async fn main() -> anyhow::Result<()> {
         config.approval_timeout_secs = Some(t);
     }
 
-    // Validate required config
-    let provider = config.provider.ok_or_anyhow("provider not configured")?;
-    let model = config.model.ok_or_anyhow("model not configured")?;
-    let api_key = resolve_api_key(config.api_key.as_deref(), &provider, config.api_key_env.as_deref())?;
+    // Resolve the provider/model. With nothing configured the CLI starts in
+    // mock mode, so a bare `kaval` opens the TUI with no API key or setup.
+    let (provider, model) = resolve_provider_and_model(config.provider, config.model.clone())?;
+    let api_key = if provider == ProviderConfig::Mock {
+        // The mock needs no credentials; start the bundled server if the port
+        // is free so the default launch can actually answer turns.
+        if kaval_mock_llm::spawn_if_free(kaval_mock_llm::DEFAULT_PORT) {
+            info!("started the bundled mock LLM on port {}", kaval_mock_llm::DEFAULT_PORT);
+        }
+        String::new()
+    } else {
+        resolve_api_key(config.api_key.as_deref(), &provider, config.api_key_env.as_deref())?
+    };
     let sandbox_mode = config.sandbox_mode.unwrap_or(config::SandboxModeConfig::WorkspaceWrite);
     // Sub-agents are opt-in (each one is a full provider call stream plus a git
     // worktree): default is the lead only. Use --max-agents N (N>1) to fan out.
@@ -353,6 +362,23 @@ fn resolve_auth_secret(arg: Option<&str>) -> anyhow::Result<String> {
 /// provider's environment variable (`config_env` override, else the built-in
 /// default) -> the OS keyring / encrypted vault. Returns a clear error when
 /// nothing is configured.
+/// Pick the provider and model to run with.
+///
+/// Explicit configuration always wins. When nothing is configured the CLI runs
+/// the bundled mock, which needs no API key, so the TUI is always reachable.
+fn resolve_provider_and_model(
+    provider: Option<ProviderConfig>,
+    model: Option<String>,
+) -> anyhow::Result<(ProviderConfig, String)> {
+    let provider = provider.unwrap_or(ProviderConfig::Mock);
+    let model = match model {
+        Some(m) => m,
+        None if provider == ProviderConfig::Mock => "mock-model".to_string(),
+        None => anyhow::bail!("model not configured: pass --model or set model in config.toml"),
+    };
+    Ok((provider, model))
+}
+
 fn resolve_api_key(
     flag: Option<&str>,
     provider: &ProviderConfig,
@@ -371,6 +397,11 @@ fn resolve_api_key_with<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
+    // The mock accepts anything, including nothing.
+    if *provider == ProviderConfig::Mock {
+        return Ok(String::new());
+    }
+
     if let Some(key) = flag {
         if !key.is_empty() {
             return Ok(key.to_string());
@@ -807,17 +838,6 @@ async fn run_tui(
     Ok(())
 }
 
-/// Extension trait for anyhow error construction.
-trait AnyhowExt<T> {
-    fn ok_or_anyhow<E: std::fmt::Display>(self, msg: E) -> anyhow::Result<T>;
-}
-
-impl<T> AnyhowExt<T> for Option<T> {
-    fn ok_or_anyhow<E: std::fmt::Display>(self, msg: E) -> anyhow::Result<T> {
-        self.ok_or_else(|| anyhow::anyhow!(msg.to_string()))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -923,6 +943,32 @@ mod tests {
 
         std::env::remove_var("KAVAL_VAULT_DIR");
         std::env::remove_var("KAVAL_VAULT_NO_KEYRING");
+    }
+
+    #[test]
+    fn mock_provider_needs_no_api_key() {
+        let key = resolve_api_key_with(None, &ProviderConfig::Mock, None, |_| None).unwrap();
+        assert!(key.is_empty());
+    }
+
+    #[test]
+    fn unconfigured_launch_defaults_to_mock() {
+        let (provider, model) = resolve_provider_and_model(None, None).unwrap();
+        assert_eq!(provider, ProviderConfig::Mock);
+        assert_eq!(model, "mock-model");
+    }
+
+    #[test]
+    fn configured_provider_model_are_respected() {
+        let (provider, model) =
+            resolve_provider_and_model(Some(ProviderConfig::Anthropic), Some("claude-x".into()))
+                .unwrap();
+        assert_eq!(provider, ProviderConfig::Anthropic);
+        assert_eq!(model, "claude-x");
+
+        // A real provider still needs an explicit model.
+        let err = resolve_provider_and_model(Some(ProviderConfig::Anthropic), None).unwrap_err();
+        assert!(err.to_string().contains("model not configured"));
     }
 
     #[test]

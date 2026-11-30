@@ -13,6 +13,27 @@ from real providers, and the phase 6+ items (context inspector, branching,
 replay, budgets). Rows marked (mine) are general knowledge, not verified against
 sources.
 
+## Running
+
+`kaval` starts with no setup. With no config file it runs the bundled mock LLM
+(no API key), which it also starts in-process, so the TUI always opens:
+
+```sh
+cargo run -p kaval-cli
+```
+
+Point it at a real provider by storing a key once, then passing provider/model:
+
+```sh
+cargo run -p kaval-cli -- auth set anthropic sk-ant-...
+cargo run -p kaval-cli -- --provider anthropic --model claude-sonnet-4-5
+```
+
+Useful flags: `--headless --prompt "..."` for a one-shot run, `--config <path>`,
+`--api-key`, `--base-url`, `--sandbox-mode`, `--max-agents`, `--token-budget`.
+The config file lives at `%APPDATA%\kaval\config.toml` on Windows and
+`~/.config/kaval/config.toml` elsewhere.
+
 ---
 
 ## 1. Architecture

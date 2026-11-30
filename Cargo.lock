@@ -962,6 +962,7 @@ dependencies = [
  "kaval-core",
  "kaval-hooks",
  "kaval-jobs",
+ "kaval-mock-llm",
  "kaval-protocol",
  "kaval-providers",
  "kaval-sandbox",

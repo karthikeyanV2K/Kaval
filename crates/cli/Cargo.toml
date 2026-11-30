@@ -39,3 +39,4 @@ tokio-stream = { workspace = true }
 anyhow = "1"
 toml = "0.8"
 kaval-vault = { path = "../vault" }
+kaval-mock-llm = { path = "../mock-llm" }

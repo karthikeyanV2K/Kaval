@@ -368,14 +368,18 @@ fn dock_lines(app: &App, body_width: u16) -> Vec<Line<'static>> {
             // Only a running job animates; a finished one shows its outcome.
             let mark = match job.state {
                 kaval_protocol::JobState::Running => theme::spinner(app.tick),
-                kaval_protocol::JobState::Completed { .. } => glyph::DONE,
-                kaval_protocol::JobState::Failed { .. } => glyph::FAIL,
+                // `state_label` already carries the outcome glyph.
+                _ => " ",
             };
             lines.push(Line::from(vec![
                 Span::styled(format!(" {mark} "), theme::fg(color)),
                 Span::styled(format!("{}  ", job.display_id()), theme::fg(color)),
                 Span::styled(
-                    wrap::truncate(&job.command, (body_width as usize).saturating_sub(34)),
+                    if job.command == job.id {
+                        String::new()
+                    } else {
+                        wrap::truncate(&job.command, (body_width as usize).saturating_sub(34))
+                    },
                     theme::body(),
                 ),
                 Span::styled(format!("  {}", job.state_label()), theme::fg(color)),

@@ -90,6 +90,19 @@ pub fn mode_color(mode: Mode) -> theme::Color {
 
 /// The app bar shared by the main and swarm views: brand, mode chip and model
 /// on the left; context meter and spend on the right.
+/// Context-window usage in percent.
+///
+/// The engine's own figure wins; the budget fraction is the fallback before
+/// the first `Stats` event arrives. Header and status line share this so they
+/// can never disagree.
+pub fn ctx_percent(app: &crate::App) -> u32 {
+    if app.ctx_pct > 0 {
+        u32::from(app.ctx_pct)
+    } else {
+        (app.budget.token_frac() * 100.0).round() as u32
+    }
+}
+
 pub fn app_bar(app: &crate::App, width: u16) -> Line<'static> {
     // The live model the host is talking to wins; the cached catalogue is only
     // a fallback for the picker's stale/absent data.
@@ -133,13 +146,7 @@ pub fn app_bar(app: &crate::App, width: u16) -> Line<'static> {
         ));
     }
 
-    // The engine's own context figure wins; the budget fraction is the
-    // fallback before the first `Stats` event arrives.
-    let ctx_pct = if app.ctx_pct > 0 {
-        u32::from(app.ctx_pct)
-    } else {
-        (app.budget.token_frac() * 100.0).round() as u32
-    };
+    let ctx_pct = ctx_percent(app);
     let ctx_frac = (ctx_pct as f64 / 100.0).clamp(0.0, 1.0);
     let ctx_color = if ctx_pct >= 90 {
         theme::danger()
@@ -150,7 +157,7 @@ pub fn app_bar(app: &crate::App, width: u16) -> Line<'static> {
     };
     let right = vec![
         Span::styled(
-            theme::meter(ctx_frac as _, 6),
+            theme::meter(ctx_frac, 6),
             theme::fg(ctx_color),
         ),
         Span::styled(format!(" ctx {}%  ", ctx_pct), theme::muted()),

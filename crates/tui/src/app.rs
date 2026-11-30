@@ -180,6 +180,19 @@ impl App {
     pub fn handle_event(&mut self, event: Event) {
         // New output pulls the viewport back to the tail.
         self.scroll = 0;
+        // The engine's own (untagged) output is the lead agent's work: mirror
+        // it into the lead pane so the swarm grid is never blank for it.
+        if matches!(
+            event,
+            Event::TextDelta { .. }
+                | Event::ToolStarted { .. }
+                | Event::ToolFinished { .. }
+                | Event::TurnComplete { .. }
+                | Event::Stats { .. }
+        ) && self.panes.iter().any(|p| p.name == "lead")
+        {
+            self.route_to_pane("lead", event.clone());
+        }
         match event {
             Event::TextDelta { text } => {
                 self.push_assistant_delta(&text);
@@ -225,6 +238,9 @@ impl App {
             }
             Event::TurnComplete { stop } => {
                 self.finish_turn(stop);
+            }
+            Event::JobStarted { id, command } => {
+                self.start_job(&id, command);
             }
             Event::JobUpdated { id, state } => {
                 self.update_job(&id, state);
@@ -366,7 +382,7 @@ impl App {
             Event::Stats { tokens, .. } => {
                 pane.tokens = tokens;
             }
-            Event::JobUpdated { .. } => {}
+            Event::JobUpdated { .. } | Event::JobStarted { .. } => {}
             Event::Agent { .. } => unreachable!("nested agent handled above"),
             Event::Providers { providers } => {
                 self.providers = providers;
@@ -400,6 +416,21 @@ impl App {
             if p.state == AgentState::Running {
                 p.state = AgentState::Done;
             }
+        }
+    }
+
+    fn start_job(&mut self, id: &str, command: String) {
+        if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
+            job.command = command;
+        } else {
+            self.jobs.push(Job {
+                id: id.to_string(),
+                command,
+                state: JobState::Running,
+                age_secs: 0,
+                owner: "lead".to_string(),
+                output: Vec::new(),
+            });
         }
     }
 
@@ -728,6 +759,12 @@ impl App {
     /// Only the spinner phase advances; at most one spinner is shown per pane.
     pub fn tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+    }
+
+    /// Advances the wall-clock counters by one real second (session timer and
+    /// running-job ages). Separate from [`App::tick`], which is the ~30 Hz
+    /// animation frame and must not drive clocks.
+    pub fn clock_tick(&mut self) {
         self.budget.elapsed_secs = self.budget.elapsed_secs.saturating_add(1);
         for j in &mut self.jobs {
             if matches!(j.state, JobState::Running) {
@@ -828,7 +865,7 @@ impl App {
 
     /// Total context size in KB.
     pub fn context_kb(&self) -> f32 {
-        self.context.iter().map(|c| c.kb).sum()
+        self.context.iter().fold(0.0_f32, |acc, c| acc + c.kb)
     }
 
     /// `true` when the dock has any content to show.

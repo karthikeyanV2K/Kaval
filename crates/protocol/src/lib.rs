@@ -36,6 +36,8 @@ pub enum Event {
     TurnComplete { stop: StopReason },
     /// Background job changed state.
     JobUpdated { id: String, state: JobState },
+    /// A background job was started (announced once, with its command line).
+    JobStarted { id: String, command: String },
     /// Live session statistics for the header/statusline.
     ///
     /// Emitted by the engine whenever the model, context usage, token/cost

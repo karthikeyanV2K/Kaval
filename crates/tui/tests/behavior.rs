@@ -114,14 +114,19 @@ fn handle_op_send_user_message_records_transcript() {
 }
 
 #[test]
-fn tick_advances_spinner_and_job_age() {
+fn frames_animate_but_only_real_seconds_age_jobs() {
     let mut app = App::new();
     app.handle_event(Event::JobUpdated { id: "1".into(), state: JobState::Running });
     let t0 = app.tick;
-    app.tick();
-    app.tick();
-    assert_eq!(app.tick, t0 + 2);
+    for _ in 0..100 {
+        app.tick(); // ~30 Hz animation frames
+    }
+    assert_eq!(app.tick, t0 + 100);
+    assert_eq!(app.jobs[0].age_secs, 0, "animation frames must not advance clocks");
+    app.clock_tick();
+    app.clock_tick();
     assert_eq!(app.jobs[0].age_secs, 2);
+    assert_eq!(app.budget.elapsed_secs, 2);
 }
 
 #[test]
@@ -344,9 +349,9 @@ fn completed_job_updated_renders_job_id_no_spinner_nonzero_age() {
     app.dock = kaval_tui::state::DockState::Expanded;
     // A running job that has aged a little, then completes.
     app.handle_event(Event::JobUpdated { id: "7".into(), state: JobState::Running });
-    app.tick();
-    app.tick();
-    app.tick();
+    app.clock_tick();
+    app.clock_tick();
+    app.clock_tick();
     app.handle_event(Event::JobUpdated {
         id: "7".into(),
         state: JobState::Completed { exit_code: 0 },
@@ -596,4 +601,37 @@ fn page_up_scrolls_and_end_follows() {
     app.handle_action(Action::ScrollUp);
     app.handle_action(Action::ScrollEnd);
     assert_eq!(app.scroll, 0);
+}
+
+#[test]
+fn job_started_shows_the_command_and_running_state() {
+    let mut app = App::new();
+    app.handle_event(Event::JobStarted { id: "job-1".into(), command: "sleep 4; echo BG".into() });
+    assert_eq!(app.jobs.len(), 1);
+    assert_eq!(app.jobs[0].command, "sleep 4; echo BG");
+    assert!(app.jobs[0].is_running());
+    // The later completion updates the same row instead of adding another.
+    app.handle_event(Event::JobUpdated { id: "job-1".into(), state: JobState::Completed { exit_code: 0 } });
+    assert_eq!(app.jobs.len(), 1);
+    assert_eq!(app.jobs[0].command, "sleep 4; echo BG");
+    assert!(!app.jobs[0].is_running());
+}
+
+#[test]
+fn untagged_output_feeds_the_lead_pane() {
+    let mut app = kaval_tui::mock::swarm_app();
+    let before = app.panes.iter().find(|p| p.name == "lead").unwrap().stream.len();
+    app.handle_event(Event::TextDelta { text: "hello from lead".into() });
+    let lead = app.panes.iter().find(|p| p.name == "lead").unwrap();
+    assert_eq!(lead.stream.len(), before + 1);
+}
+
+#[test]
+fn empty_context_title_has_no_negative_zero() {
+    let out = kaval_tui::render_to_string(&{
+        let mut a = App::new();
+        a.overlay = kaval_tui::app::Overlay::Context;
+        a
+    }, 100, 30);
+    assert!(!out.contains("-0k"), "{out}");
 }

@@ -56,6 +56,8 @@ pub fn spawn(
         let mut pending_jobs: VecDeque<CompletionEvent> = VecDeque::new();
 
         let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
+        // Jobs the frontend has already been told about.
+        let mut announced: std::collections::HashSet<u64> = std::collections::HashSet::new();
         'outer: loop {
             // ---- idle: pick the next piece of work ----
             let text = if let Some(t) = queue.pop_front() {
@@ -77,7 +79,7 @@ pub fn spawn(
                             }
                             _ => continue,
                         },
-                        got = job_rx.recv() => { if let Ok(e) = got { pending_jobs.push_back(e); } continue }
+                        got = job_rx.recv() => { if let Ok(e) = got { announce_job(&ev_tx, &e); pending_jobs.push_back(e); } continue }
                         _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
                     }
                 }
@@ -96,8 +98,12 @@ pub fn spawn(
                             continue;
                         }
                     },
-                    got = job_rx.recv() => { if let Ok(e) = got { pending_jobs.push_back(e); } continue }
-                    _ = stats_tick.tick() => { agent.emit_stats(); continue }
+                    got = job_rx.recv() => { if let Ok(e) = got { announce_job(&ev_tx, &e); pending_jobs.push_back(e); } continue }
+                    _ = stats_tick.tick() => {
+                        announce_new_jobs(&jobs, &mut announced, &ev_tx);
+                        agent.emit_stats();
+                        continue
+                    }
                 }
             };
 
@@ -129,7 +135,9 @@ pub fn spawn(
                             store_api_key(&ev_tx, &provider, &api_key);
                         }
                     },
-                    got = job_rx.recv() => { if let Ok(e) = got { pending_jobs.push_back(e); } }
+                    got = job_rx.recv() => { if let Ok(e) = got { announce_job(&ev_tx, &e); pending_jobs.push_back(e); } }
+                    // A job started by this turn's shell call shows up at once.
+                    _ = stats_tick.tick() => announce_new_jobs(&jobs, &mut announced, &ev_tx),
                 }
             }
             // Let the sub-agent turns finish before picking up the next message.
@@ -199,6 +207,24 @@ pub(crate) fn store_api_key(ev_tx: &broadcast::Sender<Event>, provider: &str, ap
         }
     }
 }
+/// Announces jobs the frontend has not seen yet, with their command lines.
+fn announce_new_jobs(
+    jobs: &JobManager,
+    seen: &mut std::collections::HashSet<u64>,
+    tx: &broadcast::Sender<Event>,
+) {
+    for info in jobs.list() {
+        if seen.insert(info.id.0) {
+            let id = format!("job-{}", info.id.0);
+            let _ = tx.send(Event::JobStarted { id: id.clone(), command: info.command });
+            // A job that already finished before the first scan still needs its outcome.
+            if !matches!(info.state, JobState::Running) {
+                let _ = tx.send(Event::JobUpdated { id, state: info.state });
+            }
+        }
+    }
+}
+
 fn announce_job(tx: &broadcast::Sender<Event>, ev: &CompletionEvent) {
     let state = match &ev.state {
         JobState::Completed { exit_code } => JobState::Completed { exit_code: *exit_code },

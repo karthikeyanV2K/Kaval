@@ -188,7 +188,7 @@ fn render_grid_footer(app: &App, frame: &mut Frame, area: Rect) {
         ),
         Span::styled("  │  ", theme::fg(theme::border())),
         Span::styled(
-            format!("ctx {}%", (app.budget.token_frac() * 100.0).round() as u32),
+            format!("ctx {}%", crate::screens::ctx_percent(app)),
             theme::muted(),
         ),
     ];

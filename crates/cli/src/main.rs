@@ -988,6 +988,7 @@ async fn run_tui(
     }
 
     let mut last_tick = Instant::now();
+    let mut last_clock = Instant::now();
     'ui: loop {
         // Drain engine events without blocking.
         loop {
@@ -1027,6 +1028,10 @@ async fn run_tui(
         if last_tick.elapsed() >= std::time::Duration::from_millis(33) {
             app.tick();
             last_tick = Instant::now();
+        }
+        if last_clock.elapsed() >= std::time::Duration::from_secs(1) {
+            app.clock_tick();
+            last_clock += std::time::Duration::from_secs(1);
         }
         terminal.draw(|f| app.render(f))?;
     }

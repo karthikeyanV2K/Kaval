@@ -104,6 +104,10 @@ pub struct App {
     pub model_filter: String,
     /// Whether the model list is stale.
     pub models_stale: bool,
+    /// Age of the model list in seconds (for the "fetched N ago" label).
+    pub models_age_secs: Option<u64>,
+    /// Selected provider chip in the model picker (0 = all).
+    pub model_provider_chip: usize,
     /// Pending approval queue.
     pub approvals: Vec<ApprovalRequest>,
     /// Cursor row in the approval queue.
@@ -204,6 +208,8 @@ impl App {
             models: Vec::new(),
             model_filter: String::new(),
             models_stale: false,
+            models_age_secs: None,
+            model_provider_chip: 0,
             approvals: Vec::new(),
             approval_cursor: 0,
             approval_checked: Vec::new(),
@@ -1113,6 +1119,37 @@ impl App {
                 self.history_draft.clear();
                 // A command typed straight into the prompt (`/jobs`) runs like
                 // a palette entry instead of being sent to the model.
+                let trimmed = text.trim();
+                let lower = trimmed.to_lowercase();
+                let is_search = lower == "/search" || lower.starts_with("/search ");
+                if is_search {
+                    let query = trimmed["/search".len()..].trim().to_string();
+                    let has_exa = self
+                        .providers
+                        .iter()
+                        .any(|p| p.id == "exa" && p.has_key);
+                    if !has_exa {
+                        // Open the connect flow on the Exa entry.
+                        self.open_overlay(Overlay::Connect);
+                        self.connect = crate::state::ConnectState::SelectProvider;
+                        let catalogue = crate::screens::connect::catalogue();
+                        self.connect_cursor = catalogue
+                            .iter()
+                            .position(|p| p.id == "exa")
+                            .unwrap_or(0);
+                        return OpOutcome::None;
+                    }
+                    if query.is_empty() {
+                        self.transcript.push(TranscriptLine::Note(
+                            "usage: /search <query>".to_string(),
+                        ));
+                        return OpOutcome::None;
+                    }
+                    let message = format!("search the web for: {query}");
+                    self.remember_history(&text);
+                    self.transcript.push(TranscriptLine::User(text.clone()));
+                    return OpOutcome::Send(Op::SendUserMessage { text: message });
+                }
                 if let Some(action) = crate::screens::palette::exact(&text) {
                     return self.handle_action(action);
                 }
@@ -1498,6 +1535,27 @@ impl App {
         // whose key expired can be fixed without leaving the picker.
         if self.overlay == Overlay::ModelPicker && key.code == KeyCode::Char('k') {
             return self.handle_action(Action::OpenConnect);
+        }
+        // Model-picker shortcuts: refresh, probe, and Tab cycles provider chips.
+        if self.overlay == Overlay::ModelPicker {
+            match key.code {
+                KeyCode::Char('r') => {
+                    return OpOutcome::Send(Op::RefreshModels);
+                }
+                KeyCode::Char('p') => {
+                    if let Some(model) = self.selected_model() {
+                        return OpOutcome::Send(Op::ProbeModel { model });
+                    }
+                    return OpOutcome::None;
+                }
+                KeyCode::Tab => {
+                    let n = screens::model_picker::provider_chips(self).len().max(1);
+                    self.model_provider_chip = (self.model_provider_chip + 1) % n;
+                    self.model_cursor = 0;
+                    return OpOutcome::None;
+                }
+                _ => {}
+            }
         }
         let overlay_open = self.overlay != Overlay::None;
         let plain = !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);

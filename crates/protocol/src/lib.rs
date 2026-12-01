@@ -20,6 +20,10 @@ pub enum Op {
     SetApiKey { provider: String, api_key: String },
     /// Switch the model the agent talks to.
     SetModel { model: String },
+    /// Re-fetch the provider's model list (may fall back to the stale cache).
+    RefreshModels,
+    /// Probe a model's capabilities (tool use, vision, reasoning, ...).
+    ProbeModel { model: String },
 }
 
 /// Events the engine streams back to frontends.

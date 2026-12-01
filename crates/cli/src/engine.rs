@@ -143,6 +143,12 @@ pub fn spawn(
                                 agent.emit_stats();
                                 continue;
                             }
+                            Some(Op::RefreshModels) => {
+                                continue;
+                            }
+                            Some(Op::ProbeModel { .. }) => {
+                                continue;
+                            }
                             _ => continue,
                         },
                         got = job_rx.recv() => { if let Ok(e) = got { announce_job(&ev_tx, &e); pending_jobs.push_back(e); } continue }
@@ -166,6 +172,12 @@ pub fn spawn(
                         Some(Op::SetModel { model }) => {
                             agent.set_model(model);
                             agent.emit_stats();
+                            continue;
+                        }
+                        Some(Op::RefreshModels) => {
+                            continue;
+                        }
+                        Some(Op::ProbeModel { .. }) => {
                             continue;
                         }
                     },
@@ -224,6 +236,8 @@ pub fn spawn(
                             Some(Op::SetModel { model }) => {
                                 pending_model = Some(model);
                             }
+                            Some(Op::RefreshModels) => {}
+                            Some(Op::ProbeModel { .. }) => {}
                         },
                         got = job_rx.recv() => { if let Ok(e) = got { announce_job(&ev_tx, &e); pending_jobs.push_back(e); } }
                         // A job started by this turn's shell call shows up at once.

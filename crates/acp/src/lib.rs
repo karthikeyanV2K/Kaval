@@ -68,6 +68,8 @@ fn op_to_events(op: &Op) -> Vec<Event> {
         Op::Approve { .. } => Vec::new(),
         Op::SetApiKey { .. } => Vec::new(),
         Op::SetModel { .. } => Vec::new(),
+        Op::RefreshModels => Vec::new(),
+        Op::ProbeModel { .. } => Vec::new(),
     }
 }
 

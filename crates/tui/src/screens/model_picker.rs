@@ -10,13 +10,38 @@ use crate::state::ModelEntry;
 use crate::theme;
 use crate::wrap;
 
-/// Indices into `app.models` that pass the provider/name filter.
+/// Distinct provider ids in the order they first appear in the model list,
+/// prefixed with `all` for the unfiltered chip.
+pub fn provider_chips(app: &crate::App) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    for model in &app.models {
+        if !seen.iter().any(|p| p == &model.provider) {
+            seen.push(model.provider.clone());
+        }
+    }
+    let mut chips = vec!["all".to_string()];
+    chips.extend(seen);
+    chips
+}
+
+/// Indices into `app.models` that pass the provider-chip and name filter.
 pub fn visible_indices(app: &crate::App) -> Vec<usize> {
     let filter = app.model_filter.to_lowercase();
+    let chips = provider_chips(app);
+    let chip_provider = if app.model_provider_chip == 0 {
+        None
+    } else {
+        chips.get(app.model_provider_chip).cloned()
+    };
     app.models
         .iter()
         .enumerate()
         .filter(|(_, model)| {
+            if let Some(provider) = &chip_provider {
+                if model.provider != *provider {
+                    return false;
+                }
+            }
             filter.is_empty()
                 || model.name.to_lowercase().contains(&filter)
                 || model.provider.to_lowercase().contains(&filter)
@@ -28,9 +53,12 @@ pub fn visible_indices(app: &crate::App) -> Vec<usize> {
 /// Renders the model picker overlay.
 pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
     let title = if app.models_stale {
-        "Models  ·  stale cache"
+        match app.models_age_secs {
+            Some(age) => format!("Models  ·  stale cache  ·  {}s ago", age),
+            None => "Models  ·  stale cache".to_string(),
+        }
     } else {
-        "Models"
+        "Models".to_string()
     };
     let inner = modal(frame, area, 90, 74, title);
     if inner.height == 0 {
@@ -69,6 +97,7 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
         ("↑↓", "move"),
         ("enter", "select"),
         ("r", "refresh"),
+        ("p", "probe"),
         ("k", "set key"),
         ("esc", "close"),
     ]));
@@ -84,21 +113,16 @@ pub fn render(app: &crate::App, frame: &mut Frame, area: Rect) {
 }
 
 fn providers_line(app: &crate::App) -> Line<'static> {
-    let mut seen: Vec<&str> = Vec::new();
-    for model in &app.models {
-        if !seen.contains(&model.provider.as_str()) {
-            seen.push(&model.provider);
-        }
-    }
-    let mut spans = vec![
-        Span::styled(" all ", theme::chip(theme::accent())),
-        Span::raw(" "),
-    ];
-    for provider in seen {
-        spans.push(Span::styled(
-            format!(" {provider} "),
-            theme::soft_chip(theme::dim()),
-        ));
+    let chips = provider_chips(app);
+    let mut spans = Vec::new();
+    for (idx, chip) in chips.iter().enumerate() {
+        let selected = idx == app.model_provider_chip;
+        let style = if selected {
+            theme::chip(theme::accent())
+        } else {
+            theme::soft_chip(theme::dim())
+        };
+        spans.push(Span::styled(format!(" {chip} "), style));
         spans.push(Span::raw(" "));
     }
     Line::from(spans)

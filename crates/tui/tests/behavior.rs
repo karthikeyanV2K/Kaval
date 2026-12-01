@@ -1194,3 +1194,221 @@ fn an_auth_error_points_at_the_connect_flow() {
     });
     assert_eq!(app.error.as_deref(), Some("provider 500"));
 }
+
+// -----------------------------------------------------------------------
+// Phase A: provider chips, r/p shortcuts, /search handling
+// -----------------------------------------------------------------------
+
+#[test]
+fn phase_a_provider_chips_list_all_then_distinct_providers_in_order() {
+    let app = kaval_tui::mock::model_picker_app();
+    let chips = kaval_tui::screens::model_picker::provider_chips(&app);
+    assert_eq!(
+        chips,
+        vec!["all", "openrouter", "groq", "anthropic"]
+    );
+}
+
+#[test]
+fn phase_a_provider_chips_empty_models_yields_just_all() {
+    let app = kaval_tui::App::new();
+    let chips = kaval_tui::screens::model_picker::provider_chips(&app);
+    assert_eq!(chips, vec!["all"]);
+}
+
+#[test]
+fn phase_a_visible_indices_all_chip_returns_every_model() {
+    let app = kaval_tui::mock::model_picker_app();
+    let visible = kaval_tui::screens::model_picker::visible_indices(&app);
+    assert_eq!(visible, vec![0, 1, 2]);
+}
+
+#[test]
+fn phase_a_visible_indices_chip_filters_to_provider() {
+    let mut app = kaval_tui::mock::model_picker_app();
+    app.overlay = kaval_tui::Overlay::ModelPicker;
+    // chip 1 = openrouter -> only model 0
+    app.model_provider_chip = 1;
+    assert_eq!(
+        kaval_tui::screens::model_picker::visible_indices(&app),
+        vec![0]
+    );
+    // chip 2 = groq -> only model 1
+    app.model_provider_chip = 2;
+    assert_eq!(
+        kaval_tui::screens::model_picker::visible_indices(&app),
+        vec![1]
+    );
+    // chip 3 = anthropic -> only model 2
+    app.model_provider_chip = 3;
+    assert_eq!(
+        kaval_tui::screens::model_picker::visible_indices(&app),
+        vec![2]
+    );
+}
+
+#[test]
+fn phase_a_visible_indices_combines_chip_and_name_filter() {
+    let mut app = kaval_tui::mock::model_picker_app();
+    app.model_provider_chip = 0;
+    app.model_filter = "claude".to_string();
+    assert_eq!(
+        kaval_tui::screens::model_picker::visible_indices(&app),
+        vec![2]
+    );
+    // chip for anthropic plus a non-matching filter -> empty
+    app.model_provider_chip = 3;
+    app.model_filter = "zzz".to_string();
+    assert!(kaval_tui::screens::model_picker::visible_indices(&app).is_empty());
+}
+
+#[test]
+fn phase_a_tab_cycles_provider_chips_and_resets_cursor() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = kaval_tui::mock::model_picker_app();
+    app.overlay = kaval_tui::Overlay::ModelPicker;
+    app.model_cursor = 2;
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    assert_eq!(app.model_provider_chip, 1);
+    assert_eq!(app.model_cursor, 0);
+    // cycle to the end and wrap
+    let n = kaval_tui::screens::model_picker::provider_chips(&app).len();
+    for _ in 0..(n - 1) {
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+    }
+    assert_eq!(app.model_provider_chip, 0);
+}
+
+#[test]
+fn phase_a_r_shortcut_emits_refresh_models() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = kaval_tui::mock::model_picker_app();
+    app.overlay = kaval_tui::Overlay::ModelPicker;
+    let outcome = app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+    assert_eq!(outcome, kaval_tui::state::OpOutcome::Send(kaval_protocol::Op::RefreshModels));
+    assert_eq!(app.overlay, kaval_tui::Overlay::ModelPicker, "picker stays open");
+}
+
+#[test]
+fn phase_a_p_shortcut_emits_probe_model_for_selected() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = kaval_tui::mock::model_picker_app();
+    app.overlay = kaval_tui::Overlay::ModelPicker;
+    app.model_cursor = 1;
+    let outcome = app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    match outcome {
+        kaval_tui::state::OpOutcome::Send(kaval_protocol::Op::ProbeModel { model }) => {
+            assert_eq!(model, "llama-3.3-70b");
+        }
+        other => panic!("expected ProbeModel, got {other:?}"),
+    }
+}
+
+#[test]
+fn phase_a_p_shortcut_with_no_selection_emits_nothing() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = kaval_tui::App::new();
+    app.overlay = kaval_tui::Overlay::ModelPicker;
+    // no models -> no selection
+    let outcome = app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+    assert!(matches!(outcome, kaval_tui::state::OpOutcome::None));
+}
+
+#[test]
+fn phase_a_search_without_exa_opens_connect_on_exa() {
+    use kaval_tui::keymap::Action;
+    let mut app = kaval_tui::App::new();
+    app.insert_text("/search rust async");
+    let outcome = app.handle_action(Action::Submit);
+    assert!(matches!(outcome, kaval_tui::state::OpOutcome::None));
+    assert_eq!(app.overlay, kaval_tui::Overlay::Connect);
+    assert!(matches!(
+        app.connect,
+        kaval_tui::state::ConnectState::SelectProvider
+    ));
+    // connect_cursor points at the Exa entry.
+    let exa = kaval_tui::screens::connect::catalogue()
+        .iter()
+        .position(|e| e.id == "exa")
+        .expect("exa in catalogue");
+    assert_eq!(app.connect_cursor, exa);
+}
+
+#[test]
+fn phase_a_search_with_exa_key_sends_transformed_message() {
+    use kaval_protocol::ProviderInfo;
+    use kaval_tui::keymap::Action;
+    let mut app = kaval_tui::App::new();
+    app.providers = vec![ProviderInfo {
+        id: "exa".into(),
+        label: "Exa".into(),
+        has_key: true,
+    }];
+    app.insert_text("/search rust async");
+    let outcome = app.handle_action(Action::Submit);
+    match outcome {
+        kaval_tui::state::OpOutcome::Send(kaval_protocol::Op::SendUserMessage { text }) => {
+            assert_eq!(text, "search the web for: rust async");
+        }
+        other => panic!("expected SendUserMessage, got {other:?}"),
+    }
+    // transcript records the original command text
+    assert!(app.transcript.iter().any(|l| matches!(
+        l,
+        kaval_tui::state::TranscriptLine::User(t) if t == "/search rust async"
+    )));
+}
+
+#[test]
+fn phase_a_search_empty_query_shows_usage() {
+    use kaval_protocol::ProviderInfo;
+    use kaval_tui::keymap::Action;
+    let mut app = kaval_tui::App::new();
+    app.providers = vec![ProviderInfo {
+        id: "exa".into(),
+        label: "Exa".into(),
+        has_key: true,
+    }];
+    app.insert_text("/search");
+    let outcome = app.handle_action(Action::Submit);
+    assert!(matches!(outcome, kaval_tui::state::OpOutcome::None));
+    assert!(app.transcript.iter().any(|l| matches!(
+        l,
+        kaval_tui::state::TranscriptLine::Note(n) if n == "usage: /search <query>"
+    )));
+}
+
+#[test]
+fn phase_a_search_is_case_insensitive_command() {
+    use kaval_protocol::ProviderInfo;
+    use kaval_tui::keymap::Action;
+    let mut app = kaval_tui::App::new();
+    app.providers = vec![ProviderInfo {
+        id: "exa".into(),
+        label: "Exa".into(),
+        has_key: true,
+    }];
+    app.insert_text("/SEARCH hello");
+    let outcome = app.handle_action(Action::Submit);
+    match outcome {
+        kaval_tui::state::OpOutcome::Send(kaval_protocol::Op::SendUserMessage { text }) => {
+            assert_eq!(text, "search the web for: hello");
+        }
+        other => panic!("expected SendUserMessage, got {other:?}"),
+    }
+}
+
+#[test]
+fn phase_a_search_does_not_match_searching_prefix() {
+    use kaval_tui::keymap::Action;
+    // "/searching" is not the /search command: it falls through (empty prompt send).
+    let mut app = kaval_tui::App::new();
+    app.insert_text("/searching foo");
+    let outcome = app.handle_action(Action::Submit);
+    // no exa key -> but because not a search command, it is treated as a normal
+    // (non-empty) message send.
+    assert!(matches!(
+        outcome,
+        kaval_tui::state::OpOutcome::Send(kaval_protocol::Op::SendUserMessage { .. })
+    ));
+}

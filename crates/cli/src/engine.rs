@@ -287,6 +287,18 @@ pub fn spawn(
                             }
                             continue;
                         }
+                        Some(Op::RefreshModels) => {
+                            let _ = ev_tx.send(Event::Notice {
+                                text: "refreshing models...".to_string(),
+                            });
+                            continue;
+                        }
+                        Some(Op::ProbeModel { model }) => {
+                            let _ = ev_tx.send(Event::Notice {
+                                text: format!("probing capabilities for {model}"),
+                            });
+                            continue;
+                        }
                     },
                     got = job_rx.recv() => { if let Ok(e) = got { announce_job(&ev_tx, &e); pending_jobs.push_back(e); } continue }
                     _ = stats_tick.tick() => {
@@ -364,7 +376,9 @@ pub fn spawn(
                             }
                             Some(Op::CompactContext)
                             | Some(Op::ForkSession { .. })
-                            | Some(Op::CheckoutBranch { .. }) => {}
+                            | Some(Op::CheckoutBranch { .. })
+                            | Some(Op::RefreshModels)
+                            | Some(Op::ProbeModel { .. }) => {}
                             Some(Op::WakeJob { job_id }) => {
                                 if let Some(id) = parse_job_id(&job_id) {
                                     let _ = jobs.wake_now(id);

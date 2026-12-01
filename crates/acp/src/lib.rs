@@ -73,7 +73,9 @@ fn op_to_events(op: &Op) -> Vec<Event> {
         | Op::ForkSession { .. }
         | Op::CheckoutBranch { .. }
         | Op::WakeJob { .. }
-        | Op::KillJob { .. } => Vec::new(),
+        | Op::KillJob { .. }
+        | Op::RefreshModels
+        | Op::ProbeModel { .. } => Vec::new(),
     }
 }
 

@@ -365,7 +365,7 @@ fn connect_overlay_lists_exa_and_its_key_page() {
         "Connect",
         "Exa (web search)",
         "not set",
-        "get a key: https://dashboard.exa.ai/api-keys",
+        "create a key at https://dashboard.exa.ai/api-keys",
     ] {
         assert!(out.contains(needle), "missing {needle}\n{out}");
     }

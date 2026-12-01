@@ -45,15 +45,13 @@ impl WebSearchTool {
         Self::with_base_url(DEFAULT_BASE_URL)
     }
 
-    /// Create the tool against an explicit API origin.
+    /// Create the tool against an explicit API origin, still keyed by the
+    /// environment fallback until a source is installed with
+    /// [`WebSearchTool::with_key_source`].
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
-        Self::with_base_url_and_key(base_url, Arc::new(env_key))
-    }
-
-    fn with_base_url_and_key(base_url: impl Into<String>, key_source: KeySource) -> Self {
         Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            key_source,
+            key_source: Arc::new(env_key),
             client: reqwest::Client::new(),
         }
     }

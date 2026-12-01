@@ -257,10 +257,11 @@ async fn main() -> anyhow::Result<()> {
     let mut tool_registry = ToolsRegistry::with_job_manager(job_manager.clone());
     tool_registry.register(Arc::new(
         kaval_tools::WebSearchTool::new().with_key_source(|| {
-            std::env::var(kaval_tools::web_search::API_KEY_ENV)
+            kaval_vault::Vault::open()
                 .ok()
+                .and_then(|vault| vault.get("exa").ok().flatten())
+                .or_else(|| std::env::var(kaval_tools::web_search::API_KEY_ENV).ok())
                 .filter(|key| !key.trim().is_empty())
-                .or_else(|| kaval_vault::Vault::open().ok()?.get("exa").ok().flatten())
         }),
     ));
 

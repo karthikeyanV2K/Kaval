@@ -563,16 +563,16 @@ impl App {
                 }
             }
             Event::ApprovalNeeded { id, tool, summary } => {
-                let risk = if is_network_tool(&tool) {
-                    "network".to_string()
+                let risk = if tool == "web_search" {
+                    "network"
                 } else {
-                    "workspace".to_string()
+                    "workspace"
                 };
                 self.approvals.push(ApprovalRequest {
                     id,
                     tool,
                     summary,
-                    risk,
+                    risk: risk.to_string(),
                     diff: None,
                 });
                 // A new request arrives ticked: the safe default is to let
@@ -1815,15 +1815,10 @@ fn wrap_index(index: usize, len: usize, delta: i32) -> usize {
     moved.rem_euclid(len as i32) as usize
 }
 
-/// `true` for tools that reach the network, so the approval modal can warn.
-fn is_network_tool(name: &str) -> bool {
-    matches!(name, "web_search" | "fetch" | "http") || name.starts_with("web_")
-}
-
 /// `true` when an error message looks like a missing or rejected API key.
 fn looks_like_auth_error(message: &str) -> bool {
     let lower = message.to_lowercase();
-    ["401", "403", "unauthorized", "invalid api key", "invalid_api_key", "no api key", "missing api key"]
+    ["401", "403", "unauthorized", "api key", "api_key"]
         .iter()
         .any(|needle| lower.contains(needle))
 }

@@ -25,7 +25,8 @@ pub struct CatalogueEntry {
     pub id: &'static str,
     /// Human-readable label shown in the list.
     pub label: &'static str,
-    /// Where the user creates a key for this provider.
+    /// What the overlay says about getting this key: usually a page URL, but
+    /// a short note for endpoints that need no real secret.
     pub hint: &'static str,
 }
 
@@ -35,22 +36,22 @@ pub fn catalogue() -> &'static [CatalogueEntry] {
         CatalogueEntry {
             id: "groq",
             label: "Groq",
-            hint: "https://console.groq.com/keys",
+            hint: "create a key at https://console.groq.com/keys",
         },
         CatalogueEntry {
             id: "openai",
             label: "OpenAI",
-            hint: "https://platform.openai.com/api-keys",
+            hint: "create a key at https://platform.openai.com/api-keys",
         },
         CatalogueEntry {
             id: "anthropic",
             label: "Anthropic",
-            hint: "https://console.anthropic.com/settings/keys",
+            hint: "create a key at https://console.anthropic.com/settings/keys",
         },
         CatalogueEntry {
             id: "gemini",
             label: "Gemini",
-            hint: "https://aistudio.google.com/apikey",
+            hint: "create a key at https://aistudio.google.com/apikey",
         },
         CatalogueEntry {
             id: "openai_compatible",
@@ -60,12 +61,12 @@ pub fn catalogue() -> &'static [CatalogueEntry] {
         CatalogueEntry {
             id: "ollama",
             label: "Ollama (local)",
-            hint: "no key needed — runs at 127.0.0.1:11434",
+            hint: "any value works — the local server ignores it",
         },
         CatalogueEntry {
             id: "exa",
             label: "Exa (web search)",
-            hint: "https://dashboard.exa.ai/api-keys",
+            hint: "create a key at https://dashboard.exa.ai/api-keys",
         },
         CatalogueEntry {
             id: "custom",
@@ -142,7 +143,7 @@ fn render_select(app: &crate::App, frame: &mut Frame, area: Rect) {
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         match selected {
-            Some(entry) => format!("get a key: {}", entry.hint),
+            Some(entry) => entry.hint.to_string(),
             None => "choose the provider whose key you want to store".to_string(),
         },
         theme::muted(),
@@ -155,14 +156,16 @@ fn render_select(app: &crate::App, frame: &mut Frame, area: Rect) {
 /// Renders the masked API-key entry for `provider`.
 fn render_enter(frame: &mut Frame, area: Rect, provider: &str, key: &str) {
     let label = entry(provider).map(|e| e.label).unwrap_or(provider);
-    let hint = entry(provider).map(|e| e.hint).unwrap_or("your provider's key page");
+    let hint = entry(provider)
+        .map(|e| e.hint)
+        .unwrap_or("ask your provider for the key");
     let masked = "*".repeat(key.chars().count());
     let lines = vec![
         Line::from(Span::styled(
             format!("api key for {label}"),
             theme::fg(theme::accent()),
         )),
-        Line::from(Span::styled(format!("get a key: {hint}"), theme::muted())),
+        Line::from(Span::styled(hint, theme::muted())),
         Line::from(""),
         Line::from(if masked.is_empty() {
             Span::styled("type or paste the key", theme::muted())

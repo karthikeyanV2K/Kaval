@@ -74,8 +74,11 @@ pub enum StopReason { EndTurn, MaxIterations, Cancelled, Error(String) }
 #[serde(rename_all = "snake_case")]
 pub enum JobState { Running, Completed { exit_code: i32 }, Failed { exit_code: i32 } }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextItemInfo { pub label: String, pub count: u32, pub tokens: u64, pub pinned: bool }
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BranchInfo { pub id: u64, pub parent: Option<u64>, pub fork_at: Option<u64>, pub events: u64, pub head: bool, pub last_stop: Option<StopReason> }
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderInfo { pub id: String, pub label: String, pub has_key: bool }
 
 /// Static description of a tool.

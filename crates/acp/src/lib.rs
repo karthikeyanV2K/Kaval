@@ -65,9 +65,12 @@ fn op_to_events(op: &Op) -> Vec<Event> {
         Op::Cancel => vec![Event::TurnComplete {
             stop: StopReason::Cancelled,
         }],
-        Op::Approve { .. } => Vec::new(),
-        Op::RefreshModels => Vec::new(),
-        Op::ProbeModel { .. } => Vec::new(),
+        // Frontend-only operations: ACP clients never send these.
+        Op::Approve { .. }
+        | Op::SetApiKey { .. }
+        | Op::SetModel { .. }
+        | Op::RefreshModels
+        | Op::ProbeModel { .. } => Vec::new(),
     }
 }
 

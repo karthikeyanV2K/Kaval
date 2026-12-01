@@ -136,6 +136,8 @@ where
     }
 
     /// List the tools the server exposes.
+    ///
+    /// Accepts both standard MCP `inputSchema` and legacy `ToolSpec.schema`.
     pub async fn list_tools(&mut self) -> Result<Vec<ToolSpec>> {
         let v = self.request("tools/list", None).await?;
         let arr = v
@@ -144,7 +146,20 @@ where
             .cloned()
             .unwrap_or_default();
         arr.into_iter()
-            .map(|t| serde_json::from_value(t).map_err(McpError::from))
+            .map(|mut t| {
+                if let Some(obj) = t.as_object_mut() {
+                    if !obj.contains_key("schema") {
+                        let input_schema = obj
+                            .remove("inputSchema")
+                            .unwrap_or_else(|| json!({ "type": "object" }));
+                        obj.insert("schema".into(), input_schema);
+                    }
+                    obj.entry("read_only").or_insert(json!(false));
+                    obj.entry("concurrency_safe").or_insert(json!(false));
+                    obj.entry("idempotent").or_insert(json!(false));
+                }
+                serde_json::from_value(t).map_err(McpError::from)
+            })
             .collect()
     }
 
@@ -222,7 +237,7 @@ impl McpClient {
     }
 }
 
-async fn dispatch(tool: &Arc<dyn Tool>, req: &Request) -> std::result::Result<Value, RpcErrorObjOut> {
+async fn dispatch_many(tools: &[Arc<dyn Tool>], req: &Request) -> std::result::Result<Value, RpcErrorObjOut> {
     match req.method.as_str() {
         "initialize" => Ok(json!({
             "protocolVersion": "2024-11-05",
@@ -230,9 +245,31 @@ async fn dispatch(tool: &Arc<dyn Tool>, req: &Request) -> std::result::Result<Va
             "serverInfo": { "name": "kaval-mcp", "version": env!("CARGO_PKG_VERSION") }
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": [tool.spec()] })),
+        "tools/list" => {
+            let specs: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    let s = t.spec();
+                    json!({
+                        "name": s.name,
+                        "description": s.description,
+                        "inputSchema": s.schema,
+                    })
+                })
+                .collect();
+            Ok(json!({ "tools": specs }))
+        }
         "tools/call" => {
             let params = req.params.clone().unwrap_or(Value::Null);
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let tool = tools
+                .iter()
+                .find(|t| t.spec().name == name)
+                .or_else(|| (tools.len() == 1 && name.is_empty()).then(|| &tools[0]))
+                .ok_or_else(|| RpcErrorObjOut {
+                    code: -32602,
+                    message: format!("unknown tool: {name}"),
+                })?;
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let cx = ToolCx::new();
             let out = tool.run(args, &cx, CancellationToken::new()).await;
@@ -259,6 +296,17 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    serve_tools(vec![tool], reader, writer).await
+}
+
+/// Serve multiple [`Tool`]s as an MCP server over `reader`/`writer`.
+///
+/// Returns when the peer closes the connection.
+pub async fn serve_tools<R, W>(tools: Vec<Arc<dyn Tool>>, reader: R, writer: W) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let mut reader = BufReader::new(reader);
     let mut writer = writer;
     loop {
@@ -276,7 +324,7 @@ where
             Err(_) => continue,
         };
         let id = req.id.clone();
-        let (result, error) = match dispatch(&tool, &req).await {
+        let (result, error) = match dispatch_many(&tools, &req).await {
             Ok(v) => (Some(v), None),
             Err(e) => (None, Some(e)),
         };

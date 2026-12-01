@@ -1113,6 +1113,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "kaval-tui-mcp"
+version = "0.1.0"
+dependencies = [
+ "crossterm",
+ "kaval-mcp",
+ "kaval-protocol",
+ "kaval-tools",
+ "kaval-tui",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "kaval-vault"
 version = "0.1.0"
 dependencies = [

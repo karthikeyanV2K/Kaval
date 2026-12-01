@@ -18,6 +18,7 @@ members = [
     "crates/context",
     "crates/cli",
     "crates/vault",
+    "crates/tui-mcp",
 ]
 
 [workspace.package]

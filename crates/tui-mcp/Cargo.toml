@@ -1,0 +1,20 @@
+[package]
+name = "kaval-tui-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kaval-tui-mcp"
+path = "src/main.rs"
+
+[dependencies]
+kaval-protocol = { path = "../protocol" }
+kaval-tools = { path = "../tools" }
+kaval-mcp = { path = "../mcp" }
+kaval-tui = { path = "../tui" }
+
+crossterm = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

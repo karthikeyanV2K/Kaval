@@ -1,17 +1,29 @@
 //! The `edit_file` tool: search/replace or apply a unified diff.
 
+use std::path::Path;
+use std::sync::Arc;
+
 use kaval_protocol::{ResKey, ToolSpec};
+use kaval_sandbox::Sandbox;
 use serde_json::{json, Value};
 
 use crate::{BoxFuture, CancellationToken, Tool, ToolCx, ToolOut};
 
 /// Edits a file via `old_string`/`new_string` replacement or a unified diff.
-pub struct EditFileTool;
+pub struct EditFileTool {
+    sandbox: Option<Arc<dyn Sandbox>>,
+}
 
 impl EditFileTool {
     /// Create the tool.
     pub fn new() -> Self {
-        Self
+        Self { sandbox: None }
+    }
+
+    /// Enforce `sandbox` path checks before reading or writing a file.
+    pub fn with_sandbox(mut self, sandbox: Arc<dyn Sandbox>) -> Self {
+        self.sandbox = Some(sandbox);
+        self
     }
 }
 
@@ -63,7 +75,22 @@ impl Tool for EditFileTool {
                 _ => return ToolOut::err("missing 'path' string argument"),
             };
 
-            let original = match tokio::fs::read_to_string(&path).await {
+            let io_path = if let Some(sb) = &self.sandbox {
+                let target = Path::new(&path);
+                let resolved = if target.is_relative() {
+                    sb.workspace().join(target)
+                } else {
+                    target.to_path_buf()
+                };
+                if let Err(e) = sb.check(&resolved) {
+                    return ToolOut::err(e.to_string());
+                }
+                resolved
+            } else {
+                Path::new(&path).to_path_buf()
+            };
+
+            let original = match tokio::fs::read_to_string(&io_path).await {
                 Ok(c) => c,
                 Err(e) => return ToolOut::err(format!("read failed: {e}")),
             };
@@ -88,7 +115,7 @@ impl Tool for EditFileTool {
                 original.replace(old, new)
             };
 
-            if let Err(e) = tokio::fs::write(&path, updated).await {
+            if let Err(e) = tokio::fs::write(&io_path, updated).await {
                 return ToolOut::err(format!("write failed: {e}"));
             }
             ToolOut::ok("file updated")

@@ -1,10 +1,10 @@
-﻿//! Retry classification and failover across an ordered list of providers.
+//! Retry classification and failover across an ordered list of providers.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::error::{ProviderError, Result};
-use crate::provider::Provider;
+use crate::provider::{EventStream, Provider};
 use crate::types::{ChatRequest, ChatResponse};
 
 /// How an error should be treated by the retry loop.
@@ -98,6 +98,49 @@ pub async fn failover(
     Err(last_err.unwrap_or_else(|| ProviderError::Unsupported("all providers failed".into())))
 }
 
+/// Try each provider's [`Provider::stream`] in order, retrying retryable
+/// failures per `policy` with exponential backoff before falling over.
+///
+/// `Terminal` and `TooLarge` errors skip retrying the failing provider and move
+/// straight to the next provider in the chain (returning the error if none
+/// remain). `on_failover` is called whenever execution moves to a subsequent
+/// provider: `(failed_id, error, next_id)`.
+pub async fn failover_stream<F>(
+    providers: &[Arc<dyn Provider>],
+    req: &ChatRequest,
+    policy: &RetryPolicy,
+    mut on_failover: F,
+) -> Result<EventStream>
+where
+    F: FnMut(&str, &ProviderError, &str) + Send,
+{
+    let mut last_err = None;
+    for (i, provider) in providers.iter().enumerate() {
+        let mut attempt = 0u32;
+        loop {
+            match provider.stream(req).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) => {
+                    let retry = matches!(policy.classify(&err), ErrorClass::Retryable)
+                        && attempt < policy.max_retries;
+                    if retry {
+                        let delay = policy.backoff(attempt);
+                        attempt += 1;
+                        tokio::time::sleep(delay).await;
+                    } else {
+                        if let Some(next) = providers.get(i + 1) {
+                            on_failover(provider.id(), &err, next.id());
+                        }
+                        last_err = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| ProviderError::Unsupported("all providers failed".into())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +171,91 @@ mod tests {
         assert_eq!(policy.backoff(1), Duration::from_millis(200));
         assert_eq!(policy.backoff(2), Duration::from_millis(250));
         assert_eq!(policy.backoff(9), Duration::from_millis(250));
+    }
+
+    struct FlakyStreamProvider {
+        id: &'static str,
+        failures_left: std::sync::atomic::AtomicUsize,
+        status: u16,
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for FlakyStreamProvider {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        async fn complete(&self, _req: &ChatRequest) -> Result<ChatResponse> {
+            unreachable!()
+        }
+
+        async fn stream(&self, _req: &ChatRequest) -> Result<EventStream> {
+            if self.failures_left.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                self.failures_left.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                return Err(ProviderError::Api {
+                    provider: self.id.into(),
+                    status: self.status,
+                    body: "rate limited".into(),
+                });
+            }
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                crate::types::StreamEvent::TextDelta("ok".into()),
+            )])))
+        }
+    }
+
+    #[tokio::test]
+    async fn failover_stream_retries_429_then_succeeds() {
+        use futures::StreamExt;
+        let primary: Arc<dyn Provider> = Arc::new(FlakyStreamProvider {
+            id: "primary",
+            failures_left: std::sync::atomic::AtomicUsize::new(2),
+            status: 429,
+        });
+        let policy = RetryPolicy {
+            max_retries: 2,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(5),
+        };
+        let req = ChatRequest::new("m");
+        let mut notices = Vec::new();
+        let mut stream = failover_stream(&[primary], &req, &policy, |a, _, b| {
+            notices.push((a.to_string(), b.to_string()));
+        })
+        .await
+        .expect("should succeed after 2 retries");
+        assert!(notices.is_empty());
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(matches!(first, crate::types::StreamEvent::TextDelta(t) if t == "ok"));
+    }
+
+    #[tokio::test]
+    async fn failover_stream_falls_over_when_retries_exhausted() {
+        use futures::StreamExt;
+        let primary: Arc<dyn Provider> = Arc::new(FlakyStreamProvider {
+            id: "primary",
+            failures_left: std::sync::atomic::AtomicUsize::new(5),
+            status: 429,
+        });
+        let backup: Arc<dyn Provider> = Arc::new(FlakyStreamProvider {
+            id: "backup",
+            failures_left: std::sync::atomic::AtomicUsize::new(0),
+            status: 200,
+        });
+        let policy = RetryPolicy {
+            max_retries: 1,
+            base_delay: Duration::from_millis(1),
+            max_delay: Duration::from_millis(5),
+        };
+        let req = ChatRequest::new("m");
+        let mut notices = Vec::new();
+        let mut stream = failover_stream(&[primary, backup], &req, &policy, |a, _, b| {
+            notices.push((a.to_string(), b.to_string()));
+        })
+        .await
+        .expect("backup should succeed");
+        assert_eq!(notices, vec![("primary".to_string(), "backup".to_string())]);
+        let first = stream.next().await.unwrap().unwrap();
+        assert!(matches!(first, crate::types::StreamEvent::TextDelta(t) if t == "ok"));
     }
 }

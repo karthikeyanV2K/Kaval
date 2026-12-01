@@ -5,7 +5,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kaval_jobs::{CompletionEvent, JobManager};
+use kaval_hooks::HookEvent;
+use kaval_jobs::{CompletionEvent, JobId, JobManager};
 use kaval_providers::provider::Provider;
 use kaval_vault::Vault;
 use kaval_protocol::{Event, JobState, Op, ProviderInfo, StopReason};
@@ -167,6 +168,9 @@ pub fn spawn(
         let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
         // Jobs the frontend has already been told about.
         let mut announced: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let _ = agent
+            .run_hook(HookEvent::SessionStart, &serde_json::json!({ "model": agent.model() }))
+            .await;
         'outer: loop {
             // ---- idle: pick the next piece of work ----
             let text = if let Some(t) = queue.pop_front() {
@@ -216,6 +220,73 @@ pub fn spawn(
                             agent.emit_stats();
                             continue;
                         }
+                        Some(Op::SetMode { mode }) => {
+                            agent.set_mode(mode);
+                            let _ = ev_tx.send(Event::Notice {
+                                text: format!("mode switched to {mode:?}").to_lowercase(),
+                            });
+                            continue;
+                        }
+                        Some(Op::CompactContext) => {
+                            let evicted = agent.compact_now();
+                            agent.emit_context();
+                            agent.emit_stats();
+                            let _ = ev_tx.send(Event::Notice {
+                                text: format!("compacted context ({evicted} items evicted)"),
+                            });
+                            continue;
+                        }
+                        Some(Op::ForkSession { event_id }) => {
+                            match agent.fork_session(event_id) {
+                                Ok(branch_id) => {
+                                    agent.emit_session_tree();
+                                    let _ = ev_tx.send(Event::Notice {
+                                        text: format!("forked and checked out branch-{branch_id}"),
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(Event::Notice {
+                                        text: format!("fork failed: {e}"),
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        Some(Op::CheckoutBranch { branch_id }) => {
+                            match agent.checkout_branch(branch_id) {
+                                Ok(()) => {
+                                    agent.emit_session_tree();
+                                    let _ = ev_tx.send(Event::Notice {
+                                        text: format!("checked out branch-{branch_id}"),
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = ev_tx.send(Event::Notice {
+                                        text: format!("checkout failed: {e}"),
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        Some(Op::WakeJob { job_id }) => {
+                            if let Some(id) = parse_job_id(&job_id) {
+                                if jobs.wake_now(id) {
+                                    let _ = ev_tx.send(Event::Notice {
+                                        text: format!("woke {id}"),
+                                    });
+                                }
+                            }
+                            continue;
+                        }
+                        Some(Op::KillJob { job_id }) => {
+                            if let Some(id) = parse_job_id(&job_id) {
+                                let _ = jobs.kill(id);
+                                let _ = ev_tx.send(Event::Notice {
+                                    text: format!("killed {id}"),
+                                });
+                            }
+                            continue;
+                        }
                     },
                     got = job_rx.recv() => { if let Ok(e) = got { announce_job(&ev_tx, &e); pending_jobs.push_back(e); } continue }
                     _ = stats_tick.tick() => {
@@ -232,6 +303,21 @@ pub fn spawn(
             };
 
             // ---- run one turn while still listening for Cancel / new input ----
+            if !agent
+                .run_hook(
+                    HookEvent::UserPromptSubmit,
+                    &serde_json::json!({ "prompt": &text }),
+                )
+                .await
+            {
+                let _ = ev_tx.send(Event::Notice {
+                    text: "prompt blocked by UserPromptSubmit hook".to_string(),
+                });
+                let _ = ev_tx.send(Event::TurnComplete {
+                    stop: StopReason::Cancelled,
+                });
+                continue;
+            }
             // Kick off the swarm's builders first: this clones the provider
             // handles and returns immediately, so it does not hold the loop
             // while the lead turn runs. Their events are tagged with the
@@ -244,6 +330,7 @@ pub fn spawn(
             // middle of a stream would break it.
             let mut pending_key: Option<(String, String)> = None;
             let mut pending_model: Option<String> = None;
+            let mut pending_mode: Option<kaval_protocol::AgentMode> = None;
             {
                 // The turn future holds `agent` mutably; the scope ends the
                 // borrow so the snapshots below can read the finished state.
@@ -272,6 +359,22 @@ pub fn spawn(
                             Some(Op::SetModel { model }) => {
                                 pending_model = Some(model);
                             }
+                            Some(Op::SetMode { mode }) => {
+                                pending_mode = Some(mode);
+                            }
+                            Some(Op::CompactContext)
+                            | Some(Op::ForkSession { .. })
+                            | Some(Op::CheckoutBranch { .. }) => {}
+                            Some(Op::WakeJob { job_id }) => {
+                                if let Some(id) = parse_job_id(&job_id) {
+                                    let _ = jobs.wake_now(id);
+                                }
+                            }
+                            Some(Op::KillJob { job_id }) => {
+                                if let Some(id) = parse_job_id(&job_id) {
+                                    let _ = jobs.kill(id);
+                                }
+                            }
                         },
                         got = job_rx.recv() => { if let Ok(e) = got { announce_job(&ev_tx, &e); pending_jobs.push_back(e); } }
                         // A job started by this turn's shell call shows up at once.
@@ -286,6 +389,9 @@ pub fn spawn(
                 agent.set_model(model);
                 agent.emit_stats();
             }
+            if let Some(mode) = pending_mode {
+                agent.set_mode(mode);
+            }
             if let Some(err) = turn_error {
                 let ev = Event::TurnComplete {
                     stop: StopReason::Error(err),
@@ -296,6 +402,9 @@ pub fn spawn(
 
             // Refresh the inspector and tree snapshots now that the turn is
             // over, so an overlay opened at this point already shows it.
+            let _ = agent
+                .run_hook(HookEvent::Stop, &serde_json::json!({ "model": agent.model() }))
+                .await;
             agent.emit_stats();
             agent.emit_context();
             agent.emit_session_tree();
@@ -308,6 +417,11 @@ pub fn spawn(
         let _ = agent.shutdown().await;
     });
     (engine, handle)
+}
+
+/// Parse a job id string such as `"job-3"` or `"3"` into [`JobId`].
+fn parse_job_id(raw: &str) -> Option<JobId> {
+    raw.strip_prefix("job-").unwrap_or(raw).parse::<u64>().ok().map(JobId)
 }
 
 /// The known provider catalogue with per-provider key status.
@@ -493,11 +607,11 @@ mod tests {
     fn mock_agent(workspace: &std::path::Path) -> AgentLoop {
         let jobs = Arc::new(JobManager::new(workspace.join("jobs")));
         let log = EventLog::with_jsonl(workspace.join("session.jsonl")).expect("event log");
-        let sandbox = kaval_sandbox::create_with(
+        let sandbox: Arc<dyn kaval_sandbox::Sandbox> = Arc::from(kaval_sandbox::create_with(
             kaval_sandbox::SandboxMode::WorkspaceWrite,
             workspace.to_path_buf(),
             Vec::new(),
-        );
+        ));
         let providers = provider_chain(&ProviderConfig::Mock, "", None).expect("mock chain");
         AgentLoop::new(
             ToolsRegistry::with_job_manager(jobs.clone()),

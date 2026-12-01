@@ -21,7 +21,7 @@ use kaval_core::approval::{
 };
 use kaval_hooks::{HookEngine, HookEvent};
 use kaval_jobs::JobManager;
-use kaval_protocol::{BranchInfo, ContextItemInfo, Event, JobState, StopReason};
+use kaval_protocol::{AgentMode, BranchInfo, ContextItemInfo, Event, JobState, StopReason};
 use kaval_providers::{
     provider::Provider,
     types::{ChatRequest, ChatResponse, Message, Role as ProviderRole, StreamEvent, ToolCall},
@@ -77,7 +77,7 @@ pub struct AgentLoop {
     /// Background job manager (source of the running-job count).
     job_manager: JobManager,
     /// Sandbox for tool execution
-    sandbox: Box<dyn Sandbox>,
+    sandbox: Arc<dyn Sandbox>,
     /// Subagent swarm
     swarm: Swarm,
     /// Plan approval gate
@@ -104,6 +104,8 @@ pub struct AgentLoop {
     model: String,
     /// Maximum tokens per request
     max_tokens: u32,
+    /// Interaction mode (`plan`, `edit`, `auto`).
+    mode: AgentMode,
 }
 
 impl AgentLoop {
@@ -116,7 +118,7 @@ impl AgentLoop {
         inspector: Inspector,
         budget: Budget,
         job_manager: JobManager,
-        sandbox: Box<dyn Sandbox>,
+        sandbox: Arc<dyn Sandbox>,
         swarm: Swarm,
         plan_gate: PlanGate,
         hook_engine: HookEngine,
@@ -149,6 +151,7 @@ impl AgentLoop {
             system_prompt,
             model,
             max_tokens: 4096,
+            mode: AgentMode::Edit,
         }
     }
 
@@ -203,6 +206,50 @@ impl AgentLoop {
     /// Switch the model the agent talks to.
     pub fn set_model(&mut self, model: String) {
         self.model = model;
+    }
+
+    /// Switch the agent interaction mode (`plan`, `edit`, `auto`).
+    pub fn set_mode(&mut self, mode: AgentMode) {
+        self.mode = mode;
+    }
+
+    /// Run a lifecycle hook on the configured [`HookEngine`].
+    pub async fn run_hook(&self, event: HookEvent, payload: &serde_json::Value) -> bool {
+        self.hook_engine.run(event, payload).await.allow
+    }
+
+    /// Compact the context window now, evicting oldest unpinned items down to
+    /// half the current usage (or the configured budget, whichever is smaller).
+    pub fn compact_now(&mut self) -> usize {
+        let target = (self.inspector.total_tokens() / 2).min(self.budget.limit);
+        let compactor = Compactor::new(target);
+        compactor.compact(&mut self.inspector).len()
+    }
+
+    /// Fork the session tree at `event_id` (or the head branch's latest event)
+    /// and check out the new branch.
+    pub fn fork_session(&self, event_id: Option<u64>) -> Result<u64> {
+        let mut session = self.session.lock().unwrap();
+        let target = match event_id {
+            Some(id) => kaval_session::EventId(id),
+            None => {
+                let head = session.head();
+                session
+                    .branch(head)
+                    .and_then(|b| b.events.last().copied())
+                    .ok_or_else(|| anyhow::anyhow!("no events on current branch to fork from"))?
+            }
+        };
+        let branch_id = session.fork(target)?;
+        session.checkout(branch_id)?;
+        Ok(branch_id.0)
+    }
+
+    /// Switch the active head branch in the session tree.
+    pub fn checkout_branch(&self, branch_id: u64) -> Result<()> {
+        let mut session = self.session.lock().unwrap();
+        session.checkout(kaval_session::BranchId(branch_id))?;
+        Ok(())
     }
 
     /// The model the agent currently talks to.
@@ -329,6 +376,10 @@ impl AgentLoop {
     ) -> tokio::task::JoinHandle<()> {
         let providers = self.providers.clone();
         let model = self.model.clone();
+        let workspace = self.workspace.clone();
+        let job_manager = Arc::new(self.job_manager.clone());
+        let sandbox_mode = self.sandbox.mode();
+        let max_iterations = self.swarm.limits().max_iterations.min(4).max(1);
         let agents: Vec<SubAgent> = self
             .swarm
             .agents()
@@ -343,11 +394,31 @@ impl AgentLoop {
                 };
                 let name = agent.spec.name.clone();
                 let worktree = agent.spec.worktree.clone();
+                let root = worktree.clone().unwrap_or_else(|| workspace.clone());
+                let role_mode = if agent.spec.role.can_write() {
+                    sandbox_mode
+                } else {
+                    kaval_sandbox::SandboxMode::ReadOnly
+                };
+                let sub_sandbox: Arc<dyn Sandbox> =
+                    Arc::from(kaval_sandbox::create(role_mode, &root));
+                let sub_registry =
+                    ToolsRegistry::with_job_manager_and_sandbox(job_manager.clone(), sub_sandbox);
                 let sub_prompt = build_subagent_prompt(&prompt, &name, worktree.as_deref());
                 let tx = tx.clone();
                 let model = model.clone();
                 set.spawn(async move {
-                    if let Err(e) = run_subagent_turn(provider, model, name, sub_prompt, tx).await {
+                    if let Err(e) = run_subagent_turn(
+                        provider,
+                        model,
+                        name,
+                        sub_prompt,
+                        sub_registry,
+                        max_iterations,
+                        tx,
+                    )
+                    .await
+                    {
                         info!("subagent turn error: {e}");
                     }
                 });
@@ -567,40 +638,31 @@ impl AgentLoop {
     /// Stream a provider completion, forwarding text deltas on `tx` as they
     /// arrive and returning the assembled [`ChatResponse`].
     ///
-    /// Providers are tried in order; the first stream that opens wins. Tool-call
-    /// fragments are accumulated per id and attached to the returned message.
+    /// Providers are tried in order with [`kaval_providers::RetryPolicy`]
+    /// backoff on retryable errors; the first stream that opens wins.
+    /// Tool-call fragments are accumulated per id and attached to the returned
+    /// message.
     async fn stream_provider(
         &self,
         request: &ChatRequest,
         tx: &mpsc::Sender<Event>,
     ) -> Result<ChatResponse> {
-        let mut last_err = None;
-        for (i, provider) in self.providers.iter().enumerate() {
-            match provider.stream(request).await {
-                Ok(stream) => return self.consume_stream(stream, tx).await,
-                Err(e) => {
-                    // Say it out loud when the chain falls through to another
-                    // provider, so a mock answer is never mistaken for the
-                    // real one.
-                    if let Some(next) = self.providers.get(i + 1) {
-                        let _ = tx
-                            .send(Event::Notice {
-                                text: format!(
-                                    "{} failed ({}); trying {}",
-                                    provider.id(),
-                                    e,
-                                    next.id()
-                                ),
-                            })
-                            .await;
-                    }
-                    last_err = Some(e);
-                }
-            }
+        let mut notices = Vec::new();
+        let policy = kaval_providers::RetryPolicy::default();
+        let stream = kaval_providers::failover_stream(
+            &self.providers,
+            request,
+            &policy,
+            |failed_id, err, next_id| {
+                notices.push(format!("{failed_id} failed ({err}); trying {next_id}"));
+            },
+        )
+        .await;
+        for text in notices {
+            let _ = tx.send(Event::Notice { text }).await;
         }
-        Err(last_err
-            .unwrap_or_else(|| kaval_providers::ProviderError::Unsupported("no provider available".into()))
-            .into())
+        let stream = stream?;
+        self.consume_stream(stream, tx).await
     }
 
     /// Consume a provider stream, emitting [`Event::TextDelta`] per fragment.
@@ -738,13 +800,43 @@ impl AgentLoop {
             .await;
         }
 
+        // In Plan mode, block non-read-only tools before scheduling.
+        if self.mode == AgentMode::Plan {
+            let mut blocked_any = false;
+            for call in &calls {
+                let is_read_only = self
+                    .tool_registry
+                    .resolve(&call.name)
+                    .map(|t| t.spec().read_only)
+                    .unwrap_or(false);
+                if !is_read_only {
+                    blocked_any = true;
+                    let msg = format!("Blocked: `{}` is disabled in plan mode", call.name);
+                    self.messages.push(Message::tool(msg.clone(), call.id.clone()));
+                    self.emit_to(
+                        tx,
+                        Event::ToolFinished {
+                            id: call.id.clone(),
+                            output: msg,
+                        },
+                    )
+                    .await;
+                }
+            }
+            if blocked_any {
+                return Ok(());
+            }
+        }
+
         // Execute tools via the streaming scheduler.
         let core_registry = self.convert_tool_registry();
         let locks = self.lock_table.clone();
         let cancel = self.turn_cancel.clone();
         let (done_tx, mut done_rx) = mpsc::channel::<Completion>(calls.len().max(1));
-        // Gate non-read-only calls behind approval unless the sandbox is full access.
-        let full_access = self.sandbox.mode() == kaval_sandbox::SandboxMode::FullAccess;
+        // Gate non-read-only calls behind approval unless the sandbox is full access
+        // or the agent is in Auto mode.
+        let full_access = self.sandbox.mode() == kaval_sandbox::SandboxMode::FullAccess
+            || self.mode == AgentMode::Auto;
         let policy: Arc<dyn ApprovalPolicy> = Arc::new(SandboxApprovalPolicy::new(full_access));
         let notify_tx = tx.clone();
         let notify: ApprovalNotify = Arc::new(move |id, tool, summary| {
@@ -871,14 +963,24 @@ impl kaval_core::Tool for ToolAdapter {
         self.inner.keys(args)
     }
 
-    fn run<'a>(&'a self, args: serde_json::Value, _cx: &'a ToolCx, _cancel: CancellationToken) -> BoxFuture<'a, ToolOut> {
+    fn run<'a>(&'a self, args: serde_json::Value, _cx: &'a ToolCx, cancel: CancellationToken) -> BoxFuture<'a, ToolOut> {
         let inner = self.inner.clone();
         Box::pin(async move {
-            // Create fresh context and cancel token inside the async block
-            let tools_cx = kaval_tools::ToolCx::new();
             let tools_cancel = kaval_tools::CancellationToken::new();
+            if cancel.is_cancelled() {
+                tools_cancel.cancel();
+            }
+            let tools_cx = kaval_tools::ToolCx {
+                cancel: tools_cancel.clone(),
+            };
+            let forward_cancel = tools_cancel.clone();
+            let watcher = tokio::spawn(async move {
+                cancel.cancelled().await;
+                forward_cancel.cancel();
+            });
 
             let out = inner.run(args, &tools_cx, tools_cancel).await;
+            watcher.abort();
             ToolOut {
                 output: out.output,
                 error: out.error,
@@ -917,27 +1019,121 @@ fn estimate_cost_usd(tokens: u64) -> f64 {
     tokens as f64 * 0.30 / 1_000_000.0
 }
 
-/// Run a single sub-agent turn against `provider`, tagging every event with
-/// `agent` before forwarding it on `tx`.
+/// Run a multi-iteration sub-agent turn with sandboxed tools against `provider`,
+/// tagging every event with `agent` before forwarding it on `tx`.
 async fn run_subagent_turn(
     provider: Arc<dyn Provider>,
     model: String,
     agent: String,
     prompt: String,
+    tools: ToolsRegistry,
+    max_iterations: u32,
     tx: mpsc::Sender<Event>,
 ) -> Result<()> {
-    let request = ChatRequest::new(model).with_message(Message::user(prompt));
-    let mut stream = provider.stream(&request).await?;
-    while let Some(item) = stream.next().await {
-        match item? {
-            StreamEvent::TextDelta(delta) => {
-                tag_agent_event(&tx, &agent, Event::TextDelta { text: delta });
+    let mut messages = vec![Message::user(prompt)];
+    let mut stop = StopReason::EndTurn;
+
+    for iter in 0..max_iterations {
+        let mut request = ChatRequest::new(model.clone());
+        for m in &messages {
+            request = request.with_message(m.clone());
+        }
+        for name in tools.names() {
+            if let Some(t) = tools.resolve(&name) {
+                request = request.with_tool(t.spec());
             }
-            StreamEvent::ToolCallDelta { .. } => {}
-            StreamEvent::Done(_) => {}
+        }
+
+        let mut content = String::new();
+        let mut tool_order: Vec<String> = Vec::new();
+        let mut tool_fragments: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
+
+        let mut stream = provider.stream(&request).await?;
+        while let Some(item) = stream.next().await {
+            match item? {
+                StreamEvent::TextDelta(delta) => {
+                    content.push_str(&delta);
+                    tag_agent_event(&tx, &agent, Event::TextDelta { text: delta });
+                }
+                StreamEvent::ToolCallDelta {
+                    id,
+                    name,
+                    args_fragment,
+                } => {
+                    if !tool_fragments.contains_key(&id) {
+                        tool_order.push(id.clone());
+                        tool_fragments.insert(id.clone(), (String::new(), String::new()));
+                    }
+                    let entry = tool_fragments.get_mut(&id).expect("just inserted");
+                    if !name.is_empty() {
+                        entry.0 = name;
+                    }
+                    entry.1.push_str(&args_fragment);
+                }
+                StreamEvent::Done(_) => {}
+            }
+        }
+
+        if tool_order.is_empty() {
+            break;
+        }
+
+        let tool_calls: Vec<ToolCall> = tool_order
+            .into_iter()
+            .map(|id| {
+                let (name, arguments) = tool_fragments.remove(&id).expect("present");
+                ToolCall {
+                    id,
+                    name,
+                    arguments,
+                }
+            })
+            .collect();
+
+        messages.push(Message {
+            role: ProviderRole::Assistant,
+            content,
+            tool_calls: Some(tool_calls.clone()),
+            tool_call_id: None,
+        });
+
+        for call in tool_calls {
+            tag_agent_event(
+                &tx,
+                &agent,
+                Event::ToolStarted {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                },
+            );
+            let output = match tools.resolve(&call.name) {
+                Some(t) => {
+                    let args: serde_json::Value = serde_json::from_str(&call.arguments)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    let cx = kaval_tools::ToolCx::new();
+                    let out = t.run(args, &cx, kaval_tools::CancellationToken::new()).await;
+                    out.error.unwrap_or(out.output)
+                }
+                None => format!("unknown tool: {}", call.name),
+            };
+            tag_agent_event(
+                &tx,
+                &agent,
+                Event::ToolFinished {
+                    id: call.id.clone(),
+                    output: output.clone(),
+                },
+            );
+            messages.push(Message::tool(output, call.id));
+        }
+
+        if iter + 1 == max_iterations {
+            stop = StopReason::MaxIterations;
         }
     }
-    tag_agent_event(&tx, &agent, Event::TurnComplete { stop: StopReason::EndTurn });
+
+    tag_agent_event(&tx, &agent, Event::TurnComplete { stop });
     Ok(())
 }
 
@@ -1045,10 +1241,10 @@ mod tests {
     fn test_loop(provider: Arc<dyn Provider>) -> AgentLoop {
         let job_manager = JobManager::new(std::env::temp_dir().join("kaval-test-jobs"));
         let registry = ToolsRegistry::with_job_manager(Arc::new(job_manager.clone()));
-        let sandbox = kaval_sandbox::create(
+        let sandbox: Arc<dyn Sandbox> = Arc::from(kaval_sandbox::create(
             kaval_sandbox::SandboxMode::WorkspaceWrite,
             std::env::temp_dir(),
-        );
+        ));
         AgentLoop::new(
             registry,
             vec![provider],
@@ -1113,10 +1309,10 @@ mod tests {
         });
         let job_manager = JobManager::new(std::env::temp_dir().join("kaval-test-jobs-swarm"));
         let registry = ToolsRegistry::with_job_manager(Arc::new(job_manager.clone()));
-        let sandbox = kaval_sandbox::create(
+        let sandbox: Arc<dyn Sandbox> = Arc::from(kaval_sandbox::create(
             kaval_sandbox::SandboxMode::WorkspaceWrite,
             std::env::temp_dir(),
-        );
+        ));
         let swarm = Swarm::new(Limits::default());
         swarm
             .spawn(AgentSpec::new("lead", Role::Lead, "test-model", 100_000))
@@ -1229,5 +1425,54 @@ mod tests {
             }
             other => panic!("expected SessionTree, got {other:?}"),
         }
+    }
+
+    struct SlowCancellableTool;
+    impl kaval_tools::Tool for SlowCancellableTool {
+        fn spec(&self) -> kaval_protocol::ToolSpec {
+            kaval_protocol::ToolSpec {
+                name: "slow_cancellable".into(),
+                description: "waits for cancel".into(),
+                schema: serde_json::json!({}),
+                read_only: true,
+                concurrency_safe: true,
+                idempotent: true,
+            }
+        }
+        fn keys(&self, _args: &serde_json::Value) -> Vec<kaval_protocol::ResKey> {
+            Vec::new()
+        }
+        fn run<'a>(
+            &'a self,
+            _args: serde_json::Value,
+            _cx: &'a kaval_tools::ToolCx,
+            cancel: kaval_tools::CancellationToken,
+        ) -> kaval_tools::BoxFuture<'a, kaval_tools::ToolOut> {
+            Box::pin(async move {
+                cancel.cancelled().await;
+                kaval_tools::ToolOut::err("cancelled")
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_adapter_propagates_cancellation() {
+        let adapter = ToolAdapter::new(Arc::new(SlowCancellableTool));
+        let core_cancel = CancellationToken::new();
+        let core_cx = ToolCx {
+            cancel: core_cancel.clone(),
+        };
+        let trigger = core_cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            trigger.cancel();
+        });
+        let out = tokio::time::timeout(
+            Duration::from_secs(2),
+            kaval_core::Tool::run(&adapter, serde_json::json!({}), &core_cx, core_cancel),
+        )
+        .await
+        .expect("cancellation must propagate to kaval_tools::Tool");
+        assert_eq!(out.error.as_deref(), Some("cancelled"));
     }
 }

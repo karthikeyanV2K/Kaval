@@ -65,9 +65,15 @@ fn op_to_events(op: &Op) -> Vec<Event> {
         Op::Cancel => vec![Event::TurnComplete {
             stop: StopReason::Cancelled,
         }],
-        Op::Approve { .. } => Vec::new(),
-        Op::SetApiKey { .. } => Vec::new(),
-        Op::SetModel { .. } => Vec::new(),
+        Op::Approve { .. }
+        | Op::SetApiKey { .. }
+        | Op::SetModel { .. }
+        | Op::SetMode { .. }
+        | Op::CompactContext
+        | Op::ForkSession { .. }
+        | Op::CheckoutBranch { .. }
+        | Op::WakeJob { .. }
+        | Op::KillJob { .. } => Vec::new(),
     }
 }
 
@@ -192,6 +198,143 @@ where
             }
         }
     }
+    Ok(())
+}
+
+/// Serve ACP requests against a live engine (`Op` sender + `Event` broadcast
+/// receiver). Each `session/prompt` forwards `Op::SendUserMessage` to the
+/// engine and streams every resulting [`Event`] as a `session/update`
+/// notification until [`Event::TurnComplete`] arrives.
+pub async fn serve_with_engine<R, W>(
+    reader: R,
+    writer: W,
+    ops: tokio::sync::mpsc::Sender<Op>,
+    mut events: tokio::sync::broadcast::Receiver<Event>,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut reader = BufReader::new(reader);
+    let mut writer = writer;
+    let mut next_session: u64 = 0;
+
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Request = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let id = req.id.clone();
+
+        match req.method.as_str() {
+            "session/new" => {
+                next_session += 1;
+                let session_id = format!("s{next_session}");
+                if !id.is_null() {
+                    let resp = ResponseOut {
+                        jsonrpc: "2.0",
+                        id,
+                        result: Some(json!({ "sessionId": session_id })),
+                        error: None,
+                    };
+                    write_json(&mut writer, &serde_json::to_value(&resp)?).await?;
+                }
+            }
+            "session/prompt" => {
+                let session_id = req
+                    .params
+                    .as_ref()
+                    .and_then(|p| p.get("sessionId"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("s0")
+                    .to_string();
+                let mut stop_reason = "end_turn";
+                if let Some(op) = request_to_op(&req) {
+                    if ops.send(op).await.is_ok() {
+                        while let Ok(event) = events.recv().await {
+                            let done = match &event {
+                                Event::TurnComplete { stop } => {
+                                    stop_reason = match stop {
+                                        StopReason::EndTurn => "end_turn",
+                                        StopReason::MaxIterations => "max_turn_requests",
+                                        StopReason::Cancelled => "cancelled",
+                                        StopReason::Error(_) => "error",
+                                    };
+                                    true
+                                }
+                                _ => false,
+                            };
+                            let note = json!({
+                                "jsonrpc": "2.0",
+                                "method": "session/update",
+                                "params": { "sessionId": session_id, "update": event }
+                            });
+                            write_json(&mut writer, &note).await?;
+                            if done {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !id.is_null() {
+                    let resp = ResponseOut {
+                        jsonrpc: "2.0",
+                        id,
+                        result: Some(json!({ "stopReason": stop_reason })),
+                        error: None,
+                    };
+                    write_json(&mut writer, &serde_json::to_value(&resp)?).await?;
+                }
+            }
+            "session/cancel" => {
+                let _ = ops.send(Op::Cancel).await;
+                if !id.is_null() {
+                    let resp = ResponseOut {
+                        jsonrpc: "2.0",
+                        id,
+                        result: Some(json!({})),
+                        error: None,
+                    };
+                    write_json(&mut writer, &serde_json::to_value(&resp)?).await?;
+                }
+            }
+            "ping" => {
+                if !id.is_null() {
+                    let resp = ResponseOut {
+                        jsonrpc: "2.0",
+                        id,
+                        result: Some(json!({})),
+                        error: None,
+                    };
+                    write_json(&mut writer, &serde_json::to_value(&resp)?).await?;
+                }
+            }
+            other => {
+                if !id.is_null() {
+                    let resp = ResponseOut {
+                        jsonrpc: "2.0",
+                        id,
+                        result: None,
+                        error: Some(ErrorObj {
+                            code: -32601,
+                            message: format!("method not found: {other}"),
+                        }),
+                    };
+                    write_json(&mut writer, &serde_json::to_value(&resp)?).await?;
+                }
+            }
+        }
+    }
+
     Ok(())
 }
 

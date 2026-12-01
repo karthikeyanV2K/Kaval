@@ -6,6 +6,18 @@ use serde::{Deserialize, Serialize};
 /// Protocol version, bumped on breaking wire changes.
 pub const PROTOCOL_VERSION: u16 = 1;
 
+/// Agent interaction mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMode {
+    /// Plan-only: propose steps, do not write files.
+    Plan,
+    /// Edit: apply changes with approval gates.
+    Edit,
+    /// Auto: autonomous execution without approval prompts.
+    Auto,
+}
+
 /// Operations a frontend may send to the engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -20,6 +32,18 @@ pub enum Op {
     SetApiKey { provider: String, api_key: String },
     /// Switch the model the agent talks to.
     SetModel { model: String },
+    /// Switch the agent interaction mode (`plan`, `edit`, `auto`).
+    SetMode { mode: AgentMode },
+    /// Compact the context window immediately, evicting oldest unpinned items.
+    CompactContext,
+    /// Fork the session tree at `event_id` (or the latest event when `None`).
+    ForkSession { event_id: Option<u64> },
+    /// Switch the active head branch in the session tree.
+    CheckoutBranch { branch_id: u64 },
+    /// Force-wake/resume a background job, bypassing the rate limiter.
+    WakeJob { job_id: String },
+    /// Terminate a running background job.
+    KillJob { job_id: String },
 }
 
 /// Events the engine streams back to frontends.

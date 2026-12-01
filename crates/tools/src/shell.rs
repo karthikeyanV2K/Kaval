@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use kaval_jobs::{JobCommand, JobManager};
 use kaval_protocol::{ResKey, ToolSpec};
+use kaval_sandbox::Sandbox;
 use serde_json::{json, Value};
 
 use crate::{BoxFuture, CancellationToken, Tool, ToolCx, ToolOut};
@@ -17,6 +18,7 @@ use crate::{BoxFuture, CancellationToken, Tool, ToolCx, ToolOut};
 pub struct ShellTool {
     manager: Arc<JobManager>,
     default_timeout: Duration,
+    sandbox: Option<Arc<dyn Sandbox>>,
 }
 
 impl ShellTool {
@@ -25,12 +27,19 @@ impl ShellTool {
         Self {
             manager,
             default_timeout: Duration::from_secs(30),
+            sandbox: None,
         }
     }
 
     /// Override the default foreground timeout.
     pub fn with_default_timeout(mut self, timeout: Duration) -> Self {
         self.default_timeout = timeout;
+        self
+    }
+
+    /// Confine spawned foreground commands with `sandbox`.
+    pub fn with_sandbox(mut self, sandbox: Arc<dyn Sandbox>) -> Self {
+        self.sandbox = Some(sandbox);
         self
     }
 }
@@ -111,6 +120,11 @@ impl ShellTool {
         tok.args(&spec.args);
         if let Some(dir) = &spec.cwd {
             tok.current_dir(dir);
+        }
+        if let Some(sb) = &self.sandbox {
+            if let Err(e) = sb.wrap(tok.as_std_mut()) {
+                return ToolOut::err(format!("sandbox setup failed: {e}"));
+            }
         }
         tok.kill_on_drop(true);
         tok.stdout(Stdio::piped()).stderr(Stdio::piped());

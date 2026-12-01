@@ -81,6 +81,10 @@ struct Args {
     #[arg(long)]
     headless: bool,
 
+    /// Run as an ACP JSON-RPC 2.0 server over stdio
+    #[arg(long)]
+    acp: bool,
+
     /// Initial prompt to send
     #[arg(long)]
     prompt: Option<String>,
@@ -135,8 +139,8 @@ async fn main() -> anyhow::Result<()> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let args = Args::parse();
     // The TUI owns the terminal: logs must never be written to it (they corrupt
-    // the alternate screen). TUI mode logs to a file; headless logs to stderr.
-    if args.headless {
+    // the alternate screen). TUI mode logs to a file; headless/ACP log to stderr.
+    if args.headless || args.acp {
         FmtSubscriber::builder()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
@@ -235,7 +239,8 @@ async fn main() -> anyhow::Result<()> {
     // Create sandbox
     let workspace = std::env::current_dir()?;
     let writable = sanitize_writable_paths(config.writable_paths.clone().unwrap_or_default());
-    let sandbox = create_sandbox(sandbox_mode.into(), &workspace, writable);
+    let sandbox: Arc<dyn kaval_sandbox::Sandbox> =
+        Arc::from(create_sandbox(sandbox_mode.into(), &workspace, writable));
 
     // Create job manager
     let job_log_dir = dirs::data_local_dir()
@@ -246,7 +251,11 @@ async fn main() -> anyhow::Result<()> {
     let job_rx = job_manager.subscribe(); // before any job can spawn
 
     // Create tool registry with built-in tools
-    let tool_registry = ToolsRegistry::with_job_manager(job_manager.clone());
+    let mut tool_registry =
+        ToolsRegistry::with_job_manager_and_sandbox(job_manager.clone(), sandbox.clone());
+    if let Some(servers) = &config.mcp_servers {
+        register_mcp_tools(&mut tool_registry, servers).await;
+    }
 
     // Create session event log
     let session_dir = dirs::data_local_dir()
@@ -301,7 +310,25 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_approval_timeout(approval_timeout);
 
-    if args.headless {
+    if args.acp {
+        let (eng, handle) = engine::spawn(
+            agent_loop,
+            job_manager.clone(),
+            job_rx,
+            engine::ProviderContext {
+                base_url: config.base_url.clone(),
+            },
+        );
+        kaval_acp::serve_with_engine(
+            tokio::io::stdin(),
+            tokio::io::stdout(),
+            eng.ops.clone(),
+            eng.subscribe(),
+        )
+        .await?;
+        drop(eng);
+        let _ = handle.await;
+    } else if args.headless {
         run_headless(agent_loop, args.prompt, job_manager.clone(), job_rx).await?;
     } else {
         run_tui(
@@ -915,6 +942,68 @@ async fn run_tui(
     )?;
     terminal.show_cursor()?;
     Ok(())
+}
+
+/// Adapts a remote MCP tool into [`kaval_tools::Tool`] so it can run inside the
+/// parallel scheduler.
+struct McpToolAdapter {
+    spec: kaval_protocol::ToolSpec,
+    client: Arc<tokio::sync::Mutex<kaval_mcp::McpClient>>,
+}
+
+impl kaval_tools::Tool for McpToolAdapter {
+    fn spec(&self) -> kaval_protocol::ToolSpec {
+        self.spec.clone()
+    }
+
+    fn keys(&self, _args: &serde_json::Value) -> Vec<kaval_protocol::ResKey> {
+        vec![kaval_protocol::ResKey::Exclusive]
+    }
+
+    fn run<'a>(
+        &'a self,
+        args: serde_json::Value,
+        _cx: &'a kaval_tools::ToolCx,
+        _cancel: kaval_tools::CancellationToken,
+    ) -> kaval_tools::BoxFuture<'a, kaval_tools::ToolOut> {
+        let client = self.client.clone();
+        let name = self.spec.name.clone();
+        Box::pin(async move {
+            let mut guard = client.lock().await;
+            match guard.call_tool(&name, args).await {
+                Ok(val) => kaval_tools::ToolOut::ok(val.to_string()),
+                Err(e) => kaval_tools::ToolOut::err(format!("mcp tool `{name}` failed: {e}")),
+            }
+        })
+    }
+}
+
+/// Spawn configured MCP servers and register their tools into `registry`.
+async fn register_mcp_tools(
+    registry: &mut ToolsRegistry,
+    servers: &[config::McpServerConfig],
+) {
+    for srv in servers {
+        match kaval_mcp::McpClient::spawn_args(&srv.command, srv.args.clone()).await {
+            Ok(mut client) => match client.list_tools().await {
+                Ok(specs) => {
+                    let shared = Arc::new(tokio::sync::Mutex::new(client));
+                    for spec in specs {
+                        registry.register(Arc::new(McpToolAdapter {
+                            spec,
+                            client: shared.clone(),
+                        }));
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("failed to list tools from MCP server `{}`: {e}", srv.command);
+                }
+            },
+            Err(e) => {
+                tracing::warn!("failed to spawn MCP server `{}`: {e}", srv.command);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

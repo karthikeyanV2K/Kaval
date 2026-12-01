@@ -1,4 +1,4 @@
-﻿//! Configuration loading from TOML and environment variables.
+//! Configuration loading from TOML and environment variables.
 
 use std::path::PathBuf;
 
@@ -222,6 +222,14 @@ impl std::str::FromStr for SandboxModeConfig {
     }
 }
 
+/// An external MCP server to spawn and expose as tools.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerConfig {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
 /// Application configuration.
 ///
 /// Secrets are never read from or written to this file: the API key lives in
@@ -243,6 +251,8 @@ pub struct Config {
     /// Extra directories shell commands may write to under `workspace_write`
     /// (e.g. `["/tmp"]`). Linux only for now.
     pub writable_paths: Option<Vec<std::path::PathBuf>>,
+    /// External MCP servers to connect at startup.
+    pub mcp_servers: Option<Vec<McpServerConfig>>,
 }
 
 impl Config {

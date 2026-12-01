@@ -896,7 +896,12 @@ impl App {
             }
             Action::CycleMode => {
                 self.mode = self.mode.next();
-                OpOutcome::None
+                let mode = match self.mode {
+                    Mode::Plan => kaval_protocol::AgentMode::Plan,
+                    Mode::Edit => kaval_protocol::AgentMode::Edit,
+                    Mode::Auto => kaval_protocol::AgentMode::Auto,
+                };
+                OpOutcome::Send(Op::SetMode { mode })
             }
             Action::Cancel => {
                 if self.overlay != Overlay::None {
@@ -958,6 +963,24 @@ impl App {
                         self.palette_cursor = 0;
                     }
                     Overlay::None => self.insert_char(c),
+                    Overlay::Context if c == 'c' => {
+                        return OpOutcome::Send(Op::CompactContext);
+                    }
+                    Overlay::SessionTree if c == 'f' => {
+                        return OpOutcome::Send(Op::ForkSession { event_id: None });
+                    }
+                    Overlay::Jobs if c == 'w' || c == 'k' => {
+                        let idx = (self.overlay_scroll as usize)
+                            .min(self.jobs.len().saturating_sub(1));
+                        if let Some(job) = self.jobs.get(idx) {
+                            let job_id = job.id.clone();
+                            return if c == 'w' {
+                                OpOutcome::Send(Op::WakeJob { job_id })
+                            } else {
+                                OpOutcome::Send(Op::KillJob { job_id })
+                            };
+                        }
+                    }
                     // Typing in a read-only overlay must not edit the hidden prompt.
                     _ => {}
                 }

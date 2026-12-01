@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use kaval_jobs::JobManager;
 use kaval_protocol::{ResKey, ToolSpec};
+use kaval_sandbox::Sandbox;
 use serde_json::Value;
 use tokio::sync::Notify;
 
@@ -203,6 +204,20 @@ impl Registry {
         reg.register(Arc::new(GrepTool::new()));
         reg
     }
+
+    /// A registry preloaded with built-ins, wiring `shell` to `manager` and
+    /// enforcing `sandbox` in `shell` and `edit_file`.
+    pub fn with_job_manager_and_sandbox(
+        manager: Arc<JobManager>,
+        sandbox: Arc<dyn Sandbox>,
+    ) -> Self {
+        let mut reg = Registry::new();
+        reg.register(Arc::new(ShellTool::new(manager).with_sandbox(sandbox.clone())));
+        reg.register(Arc::new(ReadFileTool::new()));
+        reg.register(Arc::new(EditFileTool::new().with_sandbox(sandbox)));
+        reg.register(Arc::new(GrepTool::new()));
+        reg
+    }
 }
 
 fn default_log_dir() -> std::path::PathBuf {
@@ -333,5 +348,42 @@ mod tests {
         assert_eq!(reg.names(), vec!["edit_file", "grep", "read_file", "shell"]);
         assert!(reg.resolve("shell").is_some());
         assert!(reg.resolve("nope").is_none());
+    }
+
+    #[tokio::test]
+    async fn edit_file_respects_sandbox_path_check() {
+        let ws = temp_dir("sb-ws");
+        let outside = temp_dir("sb-out");
+        let outside_file = outside.join("secret.txt");
+        std::fs::write(&outside_file, "keep me").unwrap();
+
+        let sb: Arc<dyn kaval_sandbox::Sandbox> = Arc::from(kaval_sandbox::create(
+            kaval_sandbox::SandboxMode::WorkspaceWrite,
+            &ws,
+        ));
+        let edit = EditFileTool::new().with_sandbox(sb);
+        let cx = ToolCx::new();
+
+        let out = edit
+            .run(
+                json!({ "path": s(&outside_file), "old_string": "keep", "new_string": "pwn" }),
+                &cx,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(out.error.is_some(), "expected sandbox rejection, got ok");
+        assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "keep me");
+
+        let inside_file = ws.join("ok.txt");
+        std::fs::write(&inside_file, "hello").unwrap();
+        let out = edit
+            .run(
+                json!({ "path": "ok.txt", "old_string": "hello", "new_string": "world" }),
+                &cx,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(out.error.is_none(), "in-workspace edit failed: {:?}", out.error);
+        assert_eq!(std::fs::read_to_string(&inside_file).unwrap(), "world");
     }
 }

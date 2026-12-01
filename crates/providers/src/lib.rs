@@ -19,7 +19,7 @@ pub mod quirks;
 pub mod types;
 
 pub use error::{ProviderError, Result};
-pub use failover::{failover, ErrorClass, RetryPolicy};
+pub use failover::{failover, failover_stream, ErrorClass, RetryPolicy};
 pub use models::{Capabilities, ModelInfo, ModelLister, PriceTier, ProviderKind};
 pub use probe::CapabilityProbe;
 pub use provider::Provider;

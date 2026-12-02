@@ -149,8 +149,9 @@ fn multiline_tool_output_is_one_summary_row() {
 fn approval_modal_is_sized_to_its_content() {
     let app = mock::approval_app();
     let out = render_to_string(&app, 100, 40);
-    let top = out.lines().position(|l| l.contains("Approve")).expect("title");
-    let bottom = out.lines().collect::<Vec<_>>().iter().rposition(|l| l.contains('╰')).expect("bottom border");
+    let lines: Vec<&str> = out.lines().collect();
+    let top = lines.iter().position(|l| l.contains("Approve")).expect("title");
+    let bottom = lines[top..].iter().position(|l| l.contains('╰')).map(|i| top + i).expect("bottom border");
     assert!(bottom - top < 14, "modal is {} rows tall\n{out}", bottom - top);
 }
 
@@ -231,9 +232,9 @@ fn context_inspector_reads_a_live_snapshot_at_80x24() {
     for needle in ["Context", "14k / 200k tokens", "×24", "4.2k", "7% of 200k", "pinned"] {
         assert!(out.contains(needle), "missing {needle}\n{out}");
     }
-    let top = out.lines().position(|l| l.contains("Context")).expect("title");
     let rows: Vec<&str> = out.lines().collect();
-    let bottom = rows.iter().rposition(|l| l.contains('╰')).expect("bottom");
+    let top = rows.iter().position(|l| l.contains("Context")).expect("title");
+    let bottom = rows[top..].iter().position(|l| l.contains('╰')).map(|i| top + i).expect("bottom");
     assert!(bottom - top < 12, "modal is {} rows tall\n{out}", bottom - top);
 }
 
@@ -258,8 +259,8 @@ fn session_tree_reads_a_live_snapshot_at_80x24() {
     for needle in ["Session tree", "main", "137 events", "✓ done", "current"] {
         assert!(out.contains(needle), "missing {needle}\n{out}");
     }
-    let top = out.lines().position(|l| l.contains("Session tree")).expect("title");
     let rows: Vec<&str> = out.lines().collect();
-    let bottom = rows.iter().rposition(|l| l.contains('╰')).expect("bottom");
+    let top = rows.iter().position(|l| l.contains("Session tree")).expect("title");
+    let bottom = rows[top..].iter().position(|l| l.contains('╰')).map(|i| top + i).expect("bottom");
     assert!(bottom - top < 8, "modal is {} rows tall\n{out}", bottom - top);
 }

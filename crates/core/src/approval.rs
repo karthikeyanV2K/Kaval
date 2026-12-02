@@ -1,4 +1,4 @@
-﻿//! Tool-approval gating.
+//! Tool-approval gating.
 //!
 //! Before a non-`read_only` call runs under a restricted sandbox, the
 //! scheduler asks an [`ApprovalGate`]. The gate consults an
@@ -7,7 +7,7 @@
 //! [`ApprovalNotify`] callback, and waits (bounded by a timeout) for the
 //! decision that the host routes back via [`ApprovalRegistry::resolve`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -60,12 +60,23 @@ impl ApprovalPolicy for SandboxApprovalPolicy {
 #[derive(Clone, Default)]
 pub struct ApprovalRegistry {
     inner: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    always_tools: Arc<Mutex<HashSet<String>>>,
 }
 
 impl ApprovalRegistry {
     /// Create an empty registry.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Remember `tool` as always-approved for the rest of this session.
+    pub async fn allow_always(&self, tool: &str) {
+        self.always_tools.lock().await.insert(tool.to_string());
+    }
+
+    /// Whether `tool` has been marked always-approved for this session.
+    pub async fn is_always_allowed(&self, tool: &str) -> bool {
+        self.always_tools.lock().await.contains(tool)
     }
 
     /// Register a pending approval and return the receiver to await.
@@ -139,6 +150,9 @@ impl ApprovalGate {
     /// Returns `true` only on an explicit allow; a deny, timeout, or a dropped
     /// response channel all resolve to `false`.
     pub async fn await_decision(&self, id: &str, tool: &str, summary: &str) -> bool {
+        if self.registry.is_always_allowed(tool).await {
+            return true;
+        }
         let rx = self.registry.register(id.to_string()).await;
         (self.notify)(id.to_string(), tool.to_string(), summary.to_string());
         match timeout(self.timeout, rx).await {

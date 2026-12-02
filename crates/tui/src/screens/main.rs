@@ -4,7 +4,7 @@
 //! follow streaming output, scroll by page, and show a scrollbar — a paragraph
 //! with built-in wrapping cannot do any of those.
 
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -22,22 +22,103 @@ use crate::App;
 
 /// Renders the main (single-agent) screen.
 pub fn render(app: &App, frame: &mut Frame, area: Rect) {
-    let content_rows = if app.dock == DockState::Expanded {
+    let dock_empty = app.todos.is_empty() && app.jobs.is_empty() && !app.busy;
+    let effective_dock = if dock_empty { DockState::Off } else { app.dock };
+    let content_rows = if effective_dock == DockState::Expanded {
         // +2 for the panel border.
         dock_lines(app, area.width.saturating_sub(2)).len() as u16 + 2
     } else {
         0
     };
-    let bands = layout::main_bands_fit(area, app.dock, content_rows);
+    let bands = layout::main_bands_fit(area, effective_dock, content_rows);
     app.set_bands(bands);
     canvas(frame, area);
     render_header(app, frame, bands.header);
-    render_transcript(app, frame, bands.transcript);
+    if app.focus_split && bands.transcript.width >= 80 && bands.transcript.height >= 8 {
+        let t = app.split_transition.progress;
+        let right_pct = (42.0_f32 * t).round().clamp(18.0, 42.0) as u16;
+        let left_pct = 100u16.saturating_sub(right_pct);
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(left_pct), Constraint::Percentage(right_pct)])
+            .split(bands.transcript);
+        let mut left_bands = bands;
+        left_bands.transcript = cols[0];
+        app.set_bands(left_bands);
+        render_transcript(app, frame, cols[0]);
+        render_focus_pipeline(app, frame, cols[1]);
+    } else {
+        render_transcript(app, frame, bands.transcript);
+    }
     if bands.dock.height > 0 {
         render_dock(app, frame, bands.dock);
     }
     render_prompt(app, frame, bands.prompt);
     statusline::render(app, frame, bands.footer);
+}
+
+/// Right-hand Pipeline & Agent Inspector shown in Focus Mode (`Alt+F`),
+/// inspired by AFOT_IDE's QuantumTerm two-pane split.
+fn render_focus_pipeline(app: &App, frame: &mut Frame, area: Rect) {
+    let block = panel("pipeline · agent", false);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    let ctx_pct = screens::ctx_percent(app);
+    let ctx_frac = (ctx_pct as f64 / 100.0).clamp(0.0, 1.0);
+    let running_jobs = app.jobs.iter().filter(|j| j.is_running()).count();
+
+    let mut lines: Vec<Line<'static>> = vec![
+        section("SESSION", app.mode.label()),
+        Line::from(vec![
+            Span::styled("theme   ", theme::muted()),
+            Span::styled(theme::current_theme().label(), theme::fg(theme::accent())),
+        ]),
+        Line::from(vec![
+            Span::styled("context ", theme::muted()),
+            Span::styled(theme::meter(ctx_frac, 10), theme::fg(theme::accent())),
+            Span::styled(
+                format!(" {ctx_pct}% · {} tok · {}", crate::state::format_tokens(app.budget.tokens), app.budget.money()),
+                theme::body(),
+            ),
+        ]),
+        Line::from(""),
+        section("TIMELINE", &format!("{}/{}", app.done_todos(), app.todos.len())),
+    ];
+
+    if app.todos.is_empty() {
+        lines.push(Line::from(Span::styled("  no active tasks", theme::muted())));
+    } else {
+        for todo in app.todos.iter().take(6) {
+            let (mark, color) = match todo.state {
+                TodoState::Done => (glyph::DONE, theme::success()),
+                TodoState::Active => (glyph::POINTER, theme::warning()),
+                TodoState::Pending => (glyph::WAIT, theme::dim()),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {mark} "), theme::fg(color)),
+                Span::styled(wrap::truncate(&todo.text, inner.width.saturating_sub(5) as usize), theme::body()),
+            ]));
+        }
+    }
+
+    lines.push(Line::from(""));
+    lines.push(section("JOBS", &format!("{running_jobs} running / {} total", app.jobs.len())));
+    if app.jobs.is_empty() {
+        lines.push(Line::from(Span::styled("  no background jobs", theme::muted())));
+    } else {
+        for job in app.jobs.iter().take(4) {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {} ", job.display_id()), theme::fg(theme::violet())),
+                Span::styled(wrap::truncate(&job.command, inner.width.saturating_sub(14) as usize), theme::body()),
+            ]));
+        }
+    }
+
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }
 
 // ---------------------------------------------------------------------------
@@ -116,24 +197,37 @@ fn render_transcript(app: &App, frame: &mut Frame, area: Rect) {
 }
 
 fn render_welcome(frame: &mut Frame, area: Rect) {
-    let popup = layout::centered(area, 70, 40);
-    let lines = vec![
-        Line::from(Span::styled(
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    if area.width >= 44 && area.height >= 12 {
+        let banner = [
+            "  _  __                    _ ",
+            " | |/ / __ ___   ____ _ __| |",
+            " | ' / / _` \\ \\ / / _` | / _` |",
+            " |_|\\_\\\\__,_|\\ V /\\__,_|_\\__,_|",
+            "              \\_/              ",
+        ];
+        for row in banner {
+            lines.push(Line::from(Span::styled(row, theme::bold_fg(theme::accent()))));
+        }
+        lines.push(Line::from(""));
+    } else {
+        lines.push(Line::from(Span::styled(
             format!("{} Kaval", glyph::AGENT),
             theme::bold_fg(theme::accent()),
-        )),
-        Line::from(Span::styled(
-            "Agentic coding in plan, edit, or auto mode.",
-            theme::body(),
-        )),
-        Line::from(""),
-        hint_bar(&[
-            ("enter", "send"),
-            ("tab", "mode"),
-            ("alt+t", "dock"),
-            ("/", "commands"),
-        ]),
-    ];
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        format!("{} Kaval — Agentic coding in plan, edit, or auto mode.", glyph::AGENT),
+        theme::body(),
+    )));
+    lines.push(Line::from(""));
+    lines.push(hint_bar(&[
+        ("enter", "send"),
+        ("tab", "mode"),
+        ("alt+t", "dock"),
+        ("/", "commands"),
+    ]));
+    let popup = layout::centered(area, 76, 55);
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), popup);
 }
 

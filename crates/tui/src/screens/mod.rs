@@ -186,7 +186,7 @@ pub fn bar_line(left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: u16)
     Line::from(spans)
 }
 
-/// Dims the page and draws a titled modal, returning its content area.
+/// Draws a centered, titled modal over the active screen, returning its content area.
 pub fn modal(
     frame: &mut Frame,
     area: Rect,
@@ -194,10 +194,9 @@ pub fn modal(
     percent_y: u16,
     title: impl Into<String>,
 ) -> Rect {
-    // Wash the screen behind the dialog so it recedes without disappearing.
-    canvas(frame, area);
     let popup = crate::layout::centered(area, percent_x, percent_y);
     frame.render_widget(Clear, popup);
+    fill(frame, popup, theme::canvas());
     let block = panel(title, true);
     let inner = block.inner(popup);
     frame.render_widget(block, popup);

@@ -991,18 +991,32 @@ impl kaval_core::Tool for ToolAdapter {
 
 /// Build the system prompt.
 fn build_system_prompt() -> String {
-    r#"You are Kaval, an AI coding agent. You have access to tools for reading, writing, and executing code.
+    let os = std::env::consts::OS;
+    let shell_hint = if cfg!(windows) {
+        "cmd /C (Windows — do NOT run `ls`, `cat`, or POSIX-only commands; use `dir` or prefer `grep`/`read_file`)"
+    } else {
+        "sh -c"
+    };
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| ".".to_string());
+    format!(
+        r#"You are Kaval, an AI coding agent. You have access to tools for reading, writing, and executing code.
+
+Environment:
+- OS: {os}
+- Shell: {shell_hint}
+- Workspace: {cwd}
 
 Available tools:
 - read_file: Read a file with optional offset/limit
 - edit_file: Edit a file using old_string/new_string or unified diff
+- grep: Search for patterns in files (preferred for finding files/symbols)
 - shell: Run shell commands (with sandbox confinement)
-- grep: Search for patterns in files
 
-Always prefer reading files before editing. Run tests after making changes.
-Use the sandbox for all shell commands - it restricts writes to the workspace.
-
-Think step by step. Be concise and precise."#.to_string()
+Always prefer `grep` and `read_file` over `shell` for exploring the codebase. Run tests after making changes.
+Think step by step. Be concise and precise."#
+    )
 }
 
 /// Estimate token count for a string (rough approximation: 1 token ~= 4 chars).

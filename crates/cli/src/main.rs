@@ -776,10 +776,11 @@ fn dispatch(outcome: OpOutcome, engine: &engine::Engine, app: &mut App) {
                 send(op);
             }
         }
-        OpOutcome::Local(LocalOp::Copy(text)) => match clipboard::copy(&text) {
-            Ok(()) => app.note(format!("copied {} characters", text.chars().count())),
-            Err(e) => app.note(format!("copy failed: {e}")),
-        },
+        OpOutcome::Local(LocalOp::Copy(text)) => {
+            if let Err(e) = clipboard::copy(&text) {
+                app.note(format!("copy failed: {e}"));
+            }
+        }
         OpOutcome::Local(LocalOp::Paste) => match clipboard::paste() {
             Ok(text) if text.is_empty() => app.note("the clipboard is empty".to_string()),
             Ok(text) => {
@@ -871,11 +872,14 @@ async fn run_tui(
 
     let mut last_tick = Instant::now();
     let mut last_clock = Instant::now();
+    let mut pending_text = String::new();
+    let mut dirty = true;
     'ui: loop {
         // Drain engine events without blocking.
         loop {
             match events_rx.try_recv() {
                 Ok(ev) => {
+                    dirty = true;
                     // A new provider means a new model list: fetch it so the
                     // picker offers the models that provider actually has.
                     if let kaval_protocol::Event::ProviderChanged { provider, model } = &ev {
@@ -888,45 +892,79 @@ async fn run_tui(
                             );
                         }
                     }
-                    app.handle_event(ev);
+                    if let kaval_protocol::Event::TextDelta { text } = ev {
+                        pending_text.push_str(&text);
+                    } else {
+                        if !pending_text.is_empty() {
+                            app.handle_event(kaval_protocol::Event::TextDelta {
+                                text: std::mem::take(&mut pending_text),
+                            });
+                        }
+                        app.handle_event(ev);
+                    }
                 }
                 Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => continue,
                 Err(_) => break,
             }
         }
 
-        if event::poll(std::time::Duration::from_millis(10))? {
-            match event::read()? {
-                CrosstermEvent::Mouse(mouse) => {
-                    dispatch(app.handle_mouse(mouse), &engine, &mut app)
-                }
-                CrosstermEvent::Key(key) => {
-                    if matches!(key.code, crossterm::event::KeyCode::Char('c') | crossterm::event::KeyCode::Char('q')
-                        if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL))
-                    {
-                        let _ = engine.ops.try_send(Op::Cancel);
-                        break 'ui;
+        // Wait briefly for input, then drain all queued input events before redrawing.
+        if event::poll(std::time::Duration::from_millis(16))? {
+            loop {
+                dirty = true;
+                match event::read()? {
+                    CrosstermEvent::Mouse(mouse) => {
+                        dispatch(app.handle_mouse(mouse), &engine, &mut app)
                     }
-                    dispatch(app.handle_key(key), &engine, &mut app);
+                    CrosstermEvent::Key(key) => {
+                        if matches!(key.code, crossterm::event::KeyCode::Char('c') | crossterm::event::KeyCode::Char('q')
+                            if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL))
+                        {
+                            let _ = engine.ops.try_send(Op::Cancel);
+                            break 'ui;
+                        }
+                        dispatch(app.handle_key(key), &engine, &mut app);
+                    }
+                    // A terminal paste arrives as one event, so a multi-line block
+                    // lands in the prompt instead of being sent as many messages.
+                    CrosstermEvent::Paste(text) => {
+                        app.insert_text(&text);
+                    }
+                    _ => {}
                 }
-                // A terminal paste arrives as one event, so a multi-line block
-                // lands in the prompt instead of being sent as many messages.
-                CrosstermEvent::Paste(text) => {
-                    app.insert_text(&text);
+                if !event::poll(std::time::Duration::ZERO)? {
+                    break;
                 }
-                _ => {}
             }
         }
 
         if last_tick.elapsed() >= std::time::Duration::from_millis(33) {
+            let animating = app.busy
+                || app.split_transition.active
+                || !pending_text.is_empty()
+                || app.jobs.iter().any(|j| j.is_running());
+            if !pending_text.is_empty() {
+                let chunk = take_smooth_chunk(&mut pending_text);
+                app.handle_event(kaval_protocol::Event::TextDelta { text: chunk });
+            }
             app.tick();
+            if animating {
+                dirty = true;
+            }
             last_tick = Instant::now();
         }
         if last_clock.elapsed() >= std::time::Duration::from_secs(1) {
+            let has_running_jobs = app.jobs.iter().any(|j| j.is_running());
             app.clock_tick();
+            if has_running_jobs || app.busy || app.budget.budget_mode {
+                dirty = true;
+            }
             last_clock += std::time::Duration::from_secs(1);
         }
-        terminal.draw(|f| app.render(f))?;
+        if dirty {
+            terminal.draw(|f| app.render(f))?;
+            dirty = false;
+        }
     }
 
     // Stop the engine (closing the ops channel ends its loop), then restore the terminal.
@@ -942,6 +980,27 @@ async fn run_tui(
     )?;
     terminal.show_cursor()?;
     Ok(())
+}
+
+/// Drain an adaptive chunk from `buf` at ~30 fps so fast providers stream
+/// smoothly without falling behind on long replies.
+fn take_smooth_chunk(buf: &mut String) -> String {
+    let chars = buf.chars().count();
+    let take = if chars <= 24 {
+        3
+    } else if chars <= 120 {
+        8
+    } else {
+        (chars / 10).max(12)
+    };
+    let byte_end = buf
+        .char_indices()
+        .nth(take)
+        .map(|(idx, _)| idx)
+        .unwrap_or(buf.len());
+    let out = buf[..byte_end].to_string();
+    buf.drain(..byte_end);
+    out
 }
 
 /// Adapts a remote MCP tool into [`kaval_tools::Tool`] so it can run inside the

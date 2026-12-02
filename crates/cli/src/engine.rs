@@ -211,6 +211,11 @@ pub fn spawn(
                             let _ = approvals.resolve(&id, allow).await;
                             continue;
                         }
+                        Some(Op::ApproveAlways { id, tool }) => {
+                            approvals.allow_always(&tool).await;
+                            let _ = approvals.resolve(&id, true).await;
+                            continue;
+                        }
                         Some(Op::SetApiKey { provider, api_key }) => {
                             apply_api_key(&mut agent, &ev_tx, &provider, &api_key, &ctx);
                             continue;
@@ -222,9 +227,6 @@ pub fn spawn(
                         }
                         Some(Op::SetMode { mode }) => {
                             agent.set_mode(mode);
-                            let _ = ev_tx.send(Event::Notice {
-                                text: format!("mode switched to {mode:?}").to_lowercase(),
-                            });
                             continue;
                         }
                         Some(Op::CompactContext) => {
@@ -364,6 +366,10 @@ pub fn spawn(
                             Some(Op::SendUserMessage { text }) => queue.push_back(text),
                             Some(Op::Approve { id, allow }) => {
                                 let _ = approvals.resolve(&id, allow).await;
+                            }
+                            Some(Op::ApproveAlways { id, tool }) => {
+                                approvals.allow_always(&tool).await;
+                                let _ = approvals.resolve(&id, true).await;
                             }
                             Some(Op::SetApiKey { provider, api_key }) => {
                                 pending_key = Some((provider, api_key));

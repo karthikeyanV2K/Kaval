@@ -116,6 +116,10 @@ pub struct App {
     pub overlay: Overlay,
     /// Whether the swarm/grid view is active.
     pub swarm: bool,
+    /// Whether the two-pane focus split (`Alt+F`) is active.
+    pub focus_split: bool,
+    /// Eased transition for focus-split animations.
+    pub split_transition: crate::theme::Transition,
     /// Grid layout preset.
     pub preset: GridPreset,
     /// Index of the zoomed pane, if any.
@@ -210,6 +214,8 @@ impl App {
             ctx_pct: 0,
             overlay: Overlay::None,
             swarm: false,
+            focus_split: false,
+            split_transition: crate::theme::Transition::new(300),
             preset: GridPreset::TwoCol,
             zoom: None,
             prompt: String::new(),
@@ -857,6 +863,16 @@ impl App {
                 }
                 OpOutcome::None
             }
+            Action::ToggleFocusSplit => {
+                self.focus_split = !self.focus_split;
+                self.split_transition.trigger();
+                OpOutcome::None
+            }
+            Action::CycleTheme => {
+                let next = crate::theme::cycle_theme();
+                self.note(format!("theme: {}", next.label()));
+                OpOutcome::None
+            }
             Action::OpenJobs => {
                 self.open_overlay(Overlay::Jobs);
                 OpOutcome::None
@@ -1436,12 +1452,13 @@ impl App {
         if self.overlay == Overlay::Approval {
             match key.code {
                 KeyCode::Char('y') => return self.resolve_approvals(true),
+                KeyCode::Char('a') => return self.resolve_approvals_always(),
                 KeyCode::Char('n') => return self.resolve_approvals(false),
                 KeyCode::Esc => {
                     self.close_overlay();
                     return OpOutcome::None;
                 }
-                // Every other key is ignored: an approval needs y or n.
+                // Every other key is ignored: an approval needs y, a, or n.
                 _ => return OpOutcome::None,
             }
         }
@@ -1560,15 +1577,25 @@ impl App {
     /// Returns one `Op::Approve` per affected request: a single `Send` when
     /// only one is pending, otherwise `SendMany`.
     fn resolve_approvals(&mut self, allow: bool) -> OpOutcome {
+        self.resolve_approvals_with(|a| Op::Approve { id: a.id, allow })
+    }
+
+    fn resolve_approvals_always(&mut self) -> OpOutcome {
+        self.resolve_approvals_with(|a| Op::ApproveAlways {
+            id: a.id,
+            tool: a.tool,
+        })
+    }
+
+    fn resolve_approvals_with<F>(&mut self, mut map: F) -> OpOutcome
+    where
+        F: FnMut(crate::state::ApprovalRequest) -> Op,
+    {
         if self.approvals.is_empty() {
             self.overlay = Overlay::None;
             return OpOutcome::None;
         }
-        let ops: Vec<Op> = self
-            .approvals
-            .drain(..)
-            .map(|a| Op::Approve { id: a.id, allow })
-            .collect();
+        let ops: Vec<Op> = self.approvals.drain(..).map(&mut map).collect();
         self.overlay = Overlay::None;
         for p in &mut self.panes {
             if p.state == AgentState::NeedsApproval {
@@ -1598,6 +1625,7 @@ impl App {
     /// Only the spinner phase advances; at most one spinner is shown per pane.
     pub fn tick(&mut self) {
         self.tick = self.tick.wrapping_add(1);
+        self.split_transition.advance();
     }
 
     /// Advances the wall-clock counters by one real second (session timer and
@@ -1622,14 +1650,13 @@ impl App {
             ..HitLayout::default()
         });
         self.clear_pane_hits();
+        if self.swarm {
+            screens::swarm::render(self, frame, area);
+        } else {
+            screens::main::render(self, frame, area);
+        }
         match self.overlay {
-            Overlay::None => {
-                if self.swarm {
-                    screens::swarm::render(self, frame, area);
-                } else {
-                    screens::main::render(self, frame, area);
-                }
-            }
+            Overlay::None => {}
             Overlay::Approval => screens::approval::render(self, frame, area),
             Overlay::ModelPicker => screens::model_picker::render(self, frame, area),
             Overlay::Diff => screens::diff::render(self, frame, area),

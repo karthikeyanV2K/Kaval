@@ -66,6 +66,7 @@ fn op_to_events(op: &Op) -> Vec<Event> {
             stop: StopReason::Cancelled,
         }],
         Op::Approve { .. }
+        | Op::ApproveAlways { .. }
         | Op::SetApiKey { .. }
         | Op::SetModel { .. }
         | Op::SetMode { .. }

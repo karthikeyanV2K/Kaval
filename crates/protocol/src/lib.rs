@@ -28,6 +28,8 @@ pub enum Op {
     Cancel,
     /// Approve or deny a pending request.
     Approve { id: String, allow: bool },
+    /// Approve a pending request and remember `tool` for the rest of the session.
+    ApproveAlways { id: String, tool: String },
     /// Set an API key for a provider.
     SetApiKey { provider: String, api_key: String },
     /// Switch the model the agent talks to.

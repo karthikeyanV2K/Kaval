@@ -1056,3 +1056,29 @@ fn session_tree_snapshot_nests_forks_and_marks_the_head() {
     assert!(!root.current);
     assert!(fork.outcome.as_deref().unwrap_or("").contains("cancelled"));
 }
+
+#[test]
+fn focus_split_toggles_and_renders_pipeline_panel() {
+    let mut app = App::new();
+    assert!(!app.focus_split);
+    app.handle_key(key(KeyCode::Char('f'), KeyModifiers::ALT));
+    assert!(app.focus_split);
+    app.tick();
+    let out = kaval_tui::render_to_string(&app, 120, 32);
+    assert!(out.contains("pipeline"), "missing pipeline panel:\n{out}");
+    assert!(out.contains("SESSION"), "missing SESSION section:\n{out}");
+    assert!(out.contains("TIMELINE"), "missing TIMELINE section:\n{out}");
+}
+
+#[test]
+fn theme_cycles_through_quantum_presets() {
+    use kaval_tui::theme::{self, ThemePreset};
+    theme::set_theme(ThemePreset::Kaval);
+    let mut app = App::new();
+    for ch in "/theme".chars() {
+        app.handle_key(key(KeyCode::Char(ch), KeyModifiers::NONE));
+    }
+    app.handle_key(key(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(theme::current_theme(), ThemePreset::SakuraBloom);
+    theme::set_theme(ThemePreset::Kaval);
+}

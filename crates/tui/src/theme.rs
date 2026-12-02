@@ -6,7 +6,9 @@
 //! that carry the visual hierarchy.
 
 use std::env;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::BorderType;
@@ -68,62 +70,243 @@ pub mod glyph {
 }
 
 // ---------------------------------------------------------------------------
-// Palette
+// Palette & QuantumTheme presets (ported from AFOT_IDE QuantumTerm)
 // ---------------------------------------------------------------------------
+
+/// Named color theme presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ThemePreset {
+    Kaval = 0,
+    SakuraBloom = 1,
+    SunsetBlaze = 2,
+    MidnightBlue = 3,
+}
+
+impl ThemePreset {
+    pub const ALL: [ThemePreset; 4] = [
+        ThemePreset::Kaval,
+        ThemePreset::SakuraBloom,
+        ThemePreset::SunsetBlaze,
+        ThemePreset::MidnightBlue,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Kaval => "kaval",
+            Self::SakuraBloom => "sakura_bloom",
+            Self::SunsetBlaze => "sunset_blaze",
+            Self::MidnightBlue => "midnight_blue",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Kaval => Self::SakuraBloom,
+            Self::SakuraBloom => Self::SunsetBlaze,
+            Self::SunsetBlaze => Self::MidnightBlue,
+            Self::MidnightBlue => Self::Kaval,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::SakuraBloom,
+            2 => Self::SunsetBlaze,
+            3 => Self::MidnightBlue,
+            _ => Self::Kaval,
+        }
+    }
+}
+
+static ACTIVE_THEME: AtomicU8 = AtomicU8::new(ThemePreset::Kaval as u8);
+
+/// Returns the active [`ThemePreset`].
+pub fn current_theme() -> ThemePreset {
+    ThemePreset::from_u8(ACTIVE_THEME.load(Ordering::Relaxed))
+}
+
+/// Switches the active [`ThemePreset`].
+pub fn set_theme(preset: ThemePreset) {
+    ACTIVE_THEME.store(preset as u8, Ordering::Relaxed);
+}
+
+/// Cycles to the next [`ThemePreset`] and returns it.
+pub fn cycle_theme() -> ThemePreset {
+    let next = current_theme().next();
+    set_theme(next);
+    next
+}
+
+/// Cubic ease-in-out curve for smooth 30-60 fps UI transitions.
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+    }
+}
+
+/// Timed transition state (default 300ms) using [`ease_in_out_cubic`].
+#[derive(Debug, Clone)]
+pub struct Transition {
+    pub active: bool,
+    pub progress: f32,
+    pub duration_ms: u64,
+    start: Option<Instant>,
+}
+
+impl Default for Transition {
+    fn default() -> Self {
+        Self::new(300)
+    }
+}
+
+impl Transition {
+    pub fn new(duration_ms: u64) -> Self {
+        Self {
+            active: false,
+            progress: 1.0,
+            duration_ms: duration_ms.max(1),
+            start: None,
+        }
+    }
+
+    /// Starts a fresh transition from `0.0` toward `1.0`.
+    pub fn trigger(&mut self) {
+        self.active = true;
+        self.progress = 0.0;
+        self.start = Some(Instant::now());
+    }
+
+    /// Advances the transition; returns the eased `[0.0, 1.0]` factor.
+    pub fn advance(&mut self) -> f32 {
+        if !self.active {
+            return 1.0;
+        }
+        let elapsed = self
+            .start
+            .map(|s| s.elapsed().as_millis() as u64)
+            .unwrap_or(self.duration_ms);
+        let raw = (elapsed as f32 / self.duration_ms as f32).min(1.0);
+        self.progress = ease_in_out_cubic(raw);
+        if raw >= 1.0 {
+            self.active = false;
+            self.progress = 1.0;
+        }
+        self.progress
+    }
+}
 
 /// Page background, the darkest surface.
 pub fn bg() -> Color {
-    Color::Rgb(9, 11, 16)
+    match current_theme() {
+        ThemePreset::Kaval => Color::Rgb(9, 11, 16),
+        ThemePreset::SakuraBloom => Color::Rgb(20, 15, 20),
+        ThemePreset::SunsetBlaze => Color::Rgb(18, 10, 10),
+        ThemePreset::MidnightBlue => Color::Rgb(6, 10, 20),
+    }
 }
 
 /// Raised surface used for bars and panels.
 pub fn surface() -> Color {
-    Color::Rgb(20, 24, 33)
+    match current_theme() {
+        ThemePreset::Kaval => Color::Rgb(20, 24, 33),
+        ThemePreset::SakuraBloom => Color::Rgb(30, 20, 30),
+        ThemePreset::SunsetBlaze => Color::Rgb(28, 16, 20),
+        ThemePreset::MidnightBlue => Color::Rgb(10, 18, 34),
+    }
 }
 
 /// One step brighter than [`surface`], for selected rows and chips.
 pub fn surface_alt() -> Color {
-    Color::Rgb(30, 35, 47)
+    match current_theme() {
+        ThemePreset::Kaval => Color::Rgb(30, 35, 47),
+        ThemePreset::SakuraBloom => Color::Rgb(46, 30, 46),
+        ThemePreset::SunsetBlaze => Color::Rgb(44, 24, 28),
+        ThemePreset::MidnightBlue => Color::Rgb(18, 30, 54),
+    }
 }
 
 /// Resting border color.
 pub fn border() -> Color {
-    Color::Rgb(50, 58, 74)
+    match current_theme() {
+        ThemePreset::Kaval => Color::Rgb(84, 96, 120),
+        ThemePreset::SakuraBloom => Color::Rgb(140, 80, 115),
+        ThemePreset::SunsetBlaze => Color::Rgb(145, 72, 58),
+        ThemePreset::MidnightBlue => Color::Rgb(58, 96, 145),
+    }
 }
 
 /// Primary text.
 pub fn text() -> Color {
-    Color::Rgb(208, 214, 226)
+    match current_theme() {
+        ThemePreset::Kaval => Color::Rgb(208, 214, 226),
+        ThemePreset::SakuraBloom => Color::Rgb(255, 240, 245),
+        ThemePreset::SunsetBlaze => Color::Rgb(255, 240, 224),
+        ThemePreset::MidnightBlue => Color::Rgb(210, 220, 235),
+    }
 }
 
 /// Secondary text.
 pub fn dim() -> Color {
-    Color::Rgb(124, 133, 152)
+    match current_theme() {
+        ThemePreset::Kaval => Color::Rgb(124, 133, 152),
+        ThemePreset::SakuraBloom => Color::Rgb(200, 165, 180),
+        ThemePreset::SunsetBlaze => Color::Rgb(205, 170, 150),
+        ThemePreset::MidnightBlue => Color::Rgb(150, 165, 185),
+    }
 }
 
 /// Accent used for the agent, focus, and highlights.
 pub fn accent() -> Color {
-    Color::Rgb(96, 198, 255)
+    match current_theme() {
+        ThemePreset::Kaval => Color::Rgb(96, 198, 255),
+        ThemePreset::SakuraBloom => Color::Rgb(255, 105, 180),
+        ThemePreset::SunsetBlaze => Color::Rgb(255, 99, 71),
+        ThemePreset::MidnightBlue => Color::Rgb(72, 209, 204),
+    }
 }
 
 /// Secondary accent for swarm/agent identity.
 pub fn violet() -> Color {
-    Color::Rgb(172, 152, 255)
+    match current_theme() {
+        ThemePreset::Kaval => Color::Rgb(172, 152, 255),
+        ThemePreset::SakuraBloom => Color::Rgb(255, 182, 193),
+        ThemePreset::SunsetBlaze => Color::Rgb(255, 140, 0),
+        ThemePreset::MidnightBlue => Color::Rgb(123, 104, 238),
+    }
 }
 
 /// Success states.
 pub fn success() -> Color {
-    Color::Rgb(120, 210, 150)
+    match current_theme() {
+        ThemePreset::Kaval => Color::Rgb(120, 210, 150),
+        ThemePreset::SakuraBloom => Color::Rgb(144, 238, 144),
+        ThemePreset::SunsetBlaze => Color::Rgb(50, 205, 50),
+        ThemePreset::MidnightBlue => Color::Rgb(0, 250, 154),
+    }
 }
 
 /// Pending / caution states.
 pub fn warning() -> Color {
-    Color::Rgb(240, 196, 110)
+    match current_theme() {
+        ThemePreset::Kaval => Color::Rgb(240, 196, 110),
+        ThemePreset::SakuraBloom => Color::Rgb(255, 165, 0),
+        ThemePreset::SunsetBlaze => Color::Rgb(255, 215, 0),
+        ThemePreset::MidnightBlue => Color::Rgb(255, 215, 0),
+    }
 }
 
 /// Failure states.
 pub fn danger() -> Color {
-    Color::Rgb(240, 122, 122)
+    match current_theme() {
+        ThemePreset::Kaval => Color::Rgb(240, 122, 122),
+        ThemePreset::SakuraBloom => Color::Rgb(220, 20, 60),
+        ThemePreset::SunsetBlaze => Color::Rgb(255, 69, 0),
+        ThemePreset::MidnightBlue => Color::Rgb(255, 99, 71),
+    }
 }
 
 // ---------------------------------------------------------------------------

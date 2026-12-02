@@ -9,6 +9,10 @@ pub enum Action {
     CycleDock,
     /// Toggle the swarm/multi-agent view (Alt+A).
     ToggleSwarm,
+    /// Toggle the two-pane focus split (Alt+F / /focus).
+    ToggleFocusSplit,
+    /// Cycle the QuantumTheme preset (/theme).
+    CycleTheme,
     /// Open the job monitor (Alt+J).
     OpenJobs,
     /// Open the context inspector (Alt+C).
@@ -100,6 +104,7 @@ pub fn map(key: KeyEvent, overlay_open: bool) -> Action {
         return match key.code {
             KeyCode::Char('t') => Action::CycleDock,
             KeyCode::Char('a') => Action::ToggleSwarm,
+            KeyCode::Char('f') => Action::ToggleFocusSplit,
             KeyCode::Char('j') => Action::OpenJobs,
             KeyCode::Char('c') => Action::OpenContext,
             KeyCode::Char('b') => Action::OpenSessionTree,

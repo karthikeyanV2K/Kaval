@@ -32,6 +32,8 @@ pub enum Op {
     ApproveAlways { id: String, tool: String },
     /// Set an API key for a provider.
     SetApiKey { provider: String, api_key: String },
+    /// Start a browser (device code) login for a provider.
+    StartBrowserLogin { provider: String },
     /// Switch the model the agent talks to.
     SetModel { model: String },
     /// Switch the agent interaction mode (`plan`, `edit`, `auto`).
@@ -86,6 +88,10 @@ pub enum Event {
     Notice { text: String },
     /// The active provider and model changed.
     ProviderChanged { provider: String, model: String },
+    /// Browser login is waiting: open `url` (or enter `code` at the page).
+    LoginPrompt { provider: String, url: String, code: String },
+    /// Browser login finished (or failed) for `provider`.
+    LoginResult { provider: String, ok: bool, message: String },
 }
 
 /// A model as shown in the picker.

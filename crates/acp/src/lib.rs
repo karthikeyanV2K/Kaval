@@ -68,6 +68,7 @@ fn op_to_events(op: &Op) -> Vec<Event> {
         Op::Approve { .. }
         | Op::ApproveAlways { .. }
         | Op::SetApiKey { .. }
+        | Op::StartBrowserLogin { .. }
         | Op::SetModel { .. }
         | Op::SetMode { .. }
         | Op::CompactContext
@@ -376,6 +377,7 @@ mod tests {
         let mut got_response = false;
         let mut got_update = false;
         let mut update_text = String::new();
+        let mut saw_start_browser_login = false;
         for _ in 0..10 {
             let mut line = String::new();
             let n = reader.read_line(&mut line).await.unwrap();
@@ -416,8 +418,7 @@ mod tests {
         let (sr, sw) = tokio::io::split(server_io);
         let server = tokio::spawn(serve(sr, sw));
 
-        let mut reader = BufReader::new(cr);
-        let mut writer = cw;
+        let (mut reader, mut writer) = (BufReader::new(cr), cw);
         write_line(
             &mut writer,
             &json!({ "jsonrpc": "2.0", "id": 7, "method": "bogus/method" }),

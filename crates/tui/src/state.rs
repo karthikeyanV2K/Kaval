@@ -417,7 +417,7 @@ pub enum OpOutcome {
 pub enum LocalOp {
     /// Copy this text to the system clipboard.
     Copy(String),
-    /// Read the system clipboard and insert it where the cursor is.
+    /// Read the system clipboard and insert it into the prompt.
     Paste,
 }
 
@@ -442,5 +442,16 @@ pub enum ConnectState {
         provider: String,
         /// Key buffer typed so far.
         key: String,
+    },
+    /// Waiting for a browser (device code) login for `provider`.
+    BrowserLogin {
+        /// Provider id being signed in to.
+        provider: String,
+        /// Login URL shown once the engine has a device code.
+        url: Option<String>,
+        /// Short code to confirm on the login page.
+        code: Option<String>,
+        /// Status or error line under the link.
+        message: String,
     },
 }

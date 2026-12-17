@@ -34,12 +34,12 @@ impl Gemini {
 
     fn url(&self, model: &str, stream: bool) -> String {
         let method = if stream {
-            "streamGenerateContent?alt=sse"
+            "streamGenerateContent?alt=sse&"
         } else {
-            "generateContent"
+            "generateContent?"
         };
         format!(
-            "{}/models/{}:{}&key={}",
+            "{}/models/{}:{}key={}",
             self.base_url, model, method, self.api_key
         )
     }
@@ -285,6 +285,19 @@ mod tests {
         assert_eq!(value["role"], "user");
         assert_eq!(value["parts"][0]["functionResponse"]["name"], "read_file");
         assert_eq!(value["parts"][0]["functionResponse"]["response"]["result"], "result text");
+    }
+
+    #[test]
+    fn non_stream_url_starts_query_with_question_mark() {
+        let gemini = Gemini::new("secret");
+        assert_eq!(
+            gemini.url("gemini-1.5-flash", false),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=secret"
+        );
+        assert_eq!(
+            gemini.url("gemini-1.5-flash", true),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:streamGenerateContent?alt=sse&key=secret"
+        );
     }
 
     #[test]

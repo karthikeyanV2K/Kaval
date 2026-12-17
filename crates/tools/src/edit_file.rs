@@ -82,10 +82,24 @@ impl Tool for EditFileTool {
                 } else {
                     target.to_path_buf()
                 };
-                if let Err(e) = sb.check(&resolved) {
+                // Resolve symlinks before the check, so a link inside the
+                // workspace cannot reach a file outside it.
+                let canonical = match tokio::fs::canonicalize(&resolved).await {
+                    Ok(p) => p,
+                    Err(e) => return ToolOut::err(format!("read failed: {e}")),
+                };
+                let workspace = tokio::fs::canonicalize(sb.workspace())
+                    .await
+                    .unwrap_or_else(|_| sb.workspace().to_path_buf());
+                if let Err(e) = kaval_sandbox::check_path_with(
+                    sb.mode(),
+                    &workspace,
+                    sb.extra_writable(),
+                    &canonical,
+                ) {
                     return ToolOut::err(e.to_string());
                 }
-                resolved
+                canonical
             } else {
                 Path::new(&path).to_path_buf()
             };

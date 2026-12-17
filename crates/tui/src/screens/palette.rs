@@ -32,6 +32,7 @@ const COMMANDS: &[Cmd] = &[
     Cmd { name: "/budget", desc: "budget status" },
     Cmd { name: "/spec", desc: "tool spec" },
     Cmd { name: "/connect", desc: "add provider API key" },
+    Cmd { name: "/login", desc: "login / connect provider" },
     Cmd { name: "/copy", desc: "copy the last reply" },
     Cmd { name: "/paste", desc: "paste the clipboard" },
 ];
@@ -59,7 +60,7 @@ pub fn action_for(cmd: &Cmd) -> crate::keymap::Action {
         "/theme" => Action::CycleTheme,
         "/context" | "/budget" => Action::OpenContext,
         "/branch" | "/rewind" => Action::OpenSessionTree,
-        "/connect" => Action::OpenConnect,
+        "/connect" | "/login" => Action::OpenConnect,
         "/copy" => Action::CopyLastReply,
         "/paste" => Action::Paste,
         _ => Action::None,

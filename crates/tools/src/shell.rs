@@ -33,8 +33,7 @@ impl ShellTool {
 
     /// Override the default foreground timeout.
     pub fn with_default_timeout(mut self, timeout: Duration) -> Self {
-        self.default_timeout = timeout;
-        self
+        self.default_timeout = timeout
     }
 
     /// Confine spawned foreground commands with `sandbox`.
@@ -101,7 +100,10 @@ impl ShellTool {
         }
 
         if background {
-            let id = self.manager.spawn(spec);
+            let id = match &self.sandbox {
+                Some(sb) => self.manager.spawn_sandboxed(spec, sb.clone()),
+                None => self.manager.spawn(spec),
+            };
             let log = self
                 .manager
                 .list()
@@ -166,4 +168,3 @@ impl ShellTool {
         }
     }
 }
-

@@ -1,8 +1,10 @@
 //! The `grep` tool: ripgrep-style search with a std fallback.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use kaval_protocol::{ResKey, ToolSpec};
+use kaval_sandbox::Sandbox;
 use serde_json::{json, Value};
 
 use crate::{BoxFuture, CancellationToken, Tool, ToolCx, ToolOut};
@@ -13,12 +15,20 @@ const DEFAULT_MAX_RESULTS: usize = 200;
 ///
 /// Prefers the `rg` binary when available, otherwise falls back to a small
 /// std-only recursive walker.
-pub struct GrepTool;
+pub struct GrepTool {
+    sandbox: Option<Arc<dyn Sandbox>>,
+}
 
 impl GrepTool {
     /// Create the tool.
     pub fn new() -> Self {
-        Self
+        Self { sandbox: None }
+    }
+
+    /// Confine searches to `sandbox`'s workspace.
+    pub fn with_sandbox(mut self, sandbox: Arc<dyn Sandbox>) -> Self {
+        self.sandbox = Some(sandbox);
+        self
     }
 }
 
@@ -74,6 +84,10 @@ impl Tool for GrepTool {
                 .and_then(Value::as_str)
                 .unwrap_or(".")
                 .to_string();
+            let root = match crate::resolve_read_path(self.sandbox.as_ref(), &root).await {
+                Ok(p) => p.to_string_lossy().to_string(),
+                Err(e) => return ToolOut::err(e),
+            };
             let regex = args
                 .get("regex")
                 .and_then(Value::as_bool)
@@ -130,10 +144,20 @@ fn walk(dir: &Path, pattern: &str, regex: bool, max: usize, out: &mut Vec<String
         if out.len() >= max {
             return;
         }
+        let kind = match entry.file_type() {
+            Ok(k) => k,
+            Err(_) => continue,
+        };
+        // Do not follow links: a link inside the workspace must not expose
+        // files outside it.
+        if kind.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if kind.is_dir() {
             walk(&path, pattern, regex, max, out);
-        } else if let Ok(content) = std::fs::read_to_string(&path) {
+        } else if kind.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&path) {
             for (n, line) in content.lines().enumerate() {
                 let hit = if regex {
                     simple_regex_search(pattern, line)
@@ -146,6 +170,7 @@ fn walk(dir: &Path, pattern: &str, regex: bool, max: usize, out: &mut Vec<String
                         return;
                     }
                 }
+            }
             }
         }
     }

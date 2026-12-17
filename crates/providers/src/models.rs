@@ -114,6 +114,8 @@ pub enum ProviderKind {
     Ollama,
     /// OpenRouter `/models`.
     OpenRouter,
+    /// OpenCode Console / Zen OpenAI-compatible `/models`.
+    OpenCode,
 }
 
 impl ProviderKind {
@@ -126,6 +128,7 @@ impl ProviderKind {
             ProviderKind::Gemini => "gemini",
             ProviderKind::Ollama => "ollama",
             ProviderKind::OpenRouter => "openrouter",
+            ProviderKind::OpenCode => "opencode",
         }
     }
 
@@ -137,6 +140,7 @@ impl ProviderKind {
             ProviderKind::Gemini => "https://generativelanguage.googleapis.com/v1beta",
             ProviderKind::Ollama => "http://localhost:11434",
             ProviderKind::OpenRouter => "https://openrouter.ai/api/v1",
+            ProviderKind::OpenCode => "https://opencode.ai/inference/openai/v1",
         }
     }
 }
@@ -152,6 +156,8 @@ struct CacheEntry {
 pub struct ModelLister {
     client: reqwest::Client,
     cache: Mutex<HashMap<ProviderKind, CacheEntry>>,
+    base_override: Option<String>,
+    headers: Vec<(String, String)>,
 }
 
 impl Default for ModelLister {
@@ -166,7 +172,21 @@ impl ModelLister {
         Self {
             client: reqwest::Client::new(),
             cache: Mutex::new(HashMap::new()),
+            base_override: None,
+            headers: Vec::new(),
         }
+    }
+
+    /// Use `base_url` instead of each provider's built-in endpoint.
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        self.base_override = Some(base_url.into().trim_end_matches('/').to_string());
+        self
+    }
+
+    /// Add an extra request header (for example a workspace id).
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
     }
 
     /// List models for `kind`, using the cache when fresh.
@@ -228,15 +248,22 @@ impl ModelLister {
     }
 
     async fn fetch(&self, kind: ProviderKind, api_key: &str) -> Result<Vec<ModelInfo>> {
-        let base = kind.default_base();
+        let base = self.base_override.as_deref().unwrap_or(kind.default_base());
         match kind {
-            ProviderKind::OpenAi | ProviderKind::Groq | ProviderKind::OpenRouter => {
+            ProviderKind::OpenAi
+            | ProviderKind::Groq
+            | ProviderKind::OpenRouter
+            | ProviderKind::OpenCode => {
                 let url = format!("{base}/models");
                 let mut req = self.client.get(url);
                 if !api_key.is_empty() {
                     req = req.bearer_auth(api_key);
                 }
-                let value: ListResponse = req.send().await?.json().await?;
+                for (name, value) in &self.headers {
+                    req = req.header(name, value);
+                }
+                let resp = ensure_ok(req.send().await?, kind.name()).await?;
+                let value: ListResponse = resp.json().await?;
                 Ok(value
                     .data
                     .into_iter()
@@ -249,7 +276,8 @@ impl ModelLister {
                 if !api_key.is_empty() {
                     req = req.header("x-api-key", api_key);
                 }
-                let value: ListResponse = req.send().await?.json().await?;
+                let resp = ensure_ok(req.send().await?, kind.name()).await?;
+                let value: ListResponse = resp.json().await?;
                 Ok(value
                     .data
                     .into_iter()
@@ -262,7 +290,8 @@ impl ModelLister {
                 if !api_key.is_empty() {
                     req = req.header("x-goog-api-key", api_key);
                 }
-                let value: GeminiList = req.send().await?.json().await?;
+                let resp = ensure_ok(req.send().await?, kind.name()).await?;
+                let value: GeminiList = resp.json().await?;
                 Ok(value
                     .models
                     .into_iter()
@@ -274,7 +303,8 @@ impl ModelLister {
             }
             ProviderKind::Ollama => {
                 let url = format!("{base}/api/tags");
-                let value: OllamaList = self.client.get(url).send().await?.json().await?;
+                let resp = ensure_ok(self.client.get(url).send().await?, kind.name()).await?;
+                let value: OllamaList = resp.json().await?;
                 Ok(value
                     .models
                     .into_iter()
@@ -283,6 +313,28 @@ impl ModelLister {
             }
         }
     }
+}
+
+/// Turn a non-success HTTP response into a provider error.
+///
+/// A rejected key usually returns a JSON error object. Parsing that as a list
+/// with an empty `data` field would look like a fresh, empty catalogue, so the
+/// status is checked before the body is parsed.
+async fn ensure_ok(
+    resp: reqwest::Response,
+    provider: &str,
+) -> Result<reqwest::Response> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let body = resp.text().await.unwrap_or_default();
+    let body: String = body.chars().take(200).collect();
+    Err(ProviderError::Api {
+        provider: provider.to_string(),
+        status: status.as_u16(),
+        body,
+    })
 }
 
 /// The bundled fallback registry returned when discovery fails.
@@ -294,6 +346,7 @@ pub fn fallback(kind: ProviderKind) -> Vec<ModelInfo> {
         ProviderKind::Gemini => &["gemini-1.5-pro", "gemini-1.5-flash"],
         ProviderKind::Ollama => &["llama3", "mistral", "qwen2.5"],
         ProviderKind::OpenRouter => &["openai/gpt-4o", "anthropic/claude-3.5-sonnet"],
+        ProviderKind::OpenCode => &["big-pickle", "gpt-5.4", "claude-sonnet-4-6"],
     };
     ids.iter()
         .map(|id| ModelInfo::new(*id, kind.name()))

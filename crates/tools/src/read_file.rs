@@ -1,17 +1,28 @@
 //! The `read_file` tool: read a file, optionally a line range.
 
+use std::sync::Arc;
+
 use kaval_protocol::{ResKey, ToolSpec};
+use kaval_sandbox::Sandbox;
 use serde_json::{json, Value};
 
 use crate::{BoxFuture, CancellationToken, Tool, ToolCx, ToolOut};
 
 /// Reads a UTF-8 file, with optional 1-based `offset` and `limit`.
-pub struct ReadFileTool;
+pub struct ReadFileTool {
+    sandbox: Option<Arc<dyn Sandbox>>,
+}
 
 impl ReadFileTool {
     /// Create the tool.
     pub fn new() -> Self {
-        Self
+        Self { sandbox: None }
+    }
+
+    /// Confine reads to `sandbox`'s workspace.
+    pub fn with_sandbox(mut self, sandbox: Arc<dyn Sandbox>) -> Self {
+        self.sandbox = Some(sandbox);
+        self
     }
 }
 
@@ -61,7 +72,11 @@ impl Tool for ReadFileTool {
                 Some(p) if !p.is_empty() => p,
                 _ => return ToolOut::err("missing 'path' string argument"),
             };
-            let content = match tokio::fs::read_to_string(path).await {
+            let resolved = match crate::resolve_read_path(self.sandbox.as_ref(), path).await {
+                Ok(p) => p,
+                Err(e) => return ToolOut::err(e),
+            };
+            let content = match tokio::fs::read_to_string(&resolved).await {
                 Ok(c) => c,
                 Err(e) => return ToolOut::err(format!("read failed: {e}")),
             };

@@ -1,0 +1,1 @@
+<FULL CONTENT OF opencode_wire.rs AS READ ABOVE>

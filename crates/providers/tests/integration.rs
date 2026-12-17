@@ -61,6 +61,7 @@ fn fallback_registry_is_nonempty() {
         ProviderKind::Gemini,
         ProviderKind::Ollama,
         ProviderKind::OpenRouter,
+        ProviderKind::OpenCode,
     ] {
         let models: Vec<ModelInfo> = kaval_providers::models::fallback(kind);
         assert!(!models.is_empty(), "fallback for {kind:?} is empty");

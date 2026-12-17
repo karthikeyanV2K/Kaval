@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 kaval-protocol = { path = "../protocol" }
+kaval-sandbox = { path = "../sandbox" }
 tokio.workspace = true
